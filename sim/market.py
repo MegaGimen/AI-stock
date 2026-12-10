@@ -32,7 +32,7 @@ def collatz_knots(seed, i, k_to, cfg):
     key = (seed, i, json_key(cfg))
     st = _COLLATZ.get(key)
     if st is None:
-        st = _COLLATZ[key] = {"rng": np.random.default_rng([seed, 3, i]), "k": [0], "y": [0.0]}
+        st = _COLLATZ[key] = {"rng": np.random.default_rng([seed, 3, i]), "k": [0], "y": [0.0], "cycles": []}
     rng = st["rng"]
     while st["k"][-1] < k_to:
         while True:
@@ -42,9 +42,11 @@ def collatz_knots(seed, i, k_to, cfg):
                 break
         T = len(lx) - 1
         y = lx - lx[0] * (1 - np.arange(T + 1) / T)
-        y *= rng.uniform(*cfg["amp"]) / np.abs(y).max() * (1 if rng.random() < 0.5 else -1)
+        amp, flip = rng.uniform(*cfg["amp"]), (1 if rng.random() < 0.5 else -1)
+        y *= amp / np.abs(y).max() * flip
         step = int(rng.integers(cfg["step_hours"][0], cfg["step_hours"][1] + 1)) * 60
         k0 = st["k"][-1]
+        st["cycles"].append({"k0": int(k0), "n0": n0, "steps": T, "amp": float(amp), "flip": flip, "step_min": step})
         st["k"].extend(k0 + step * np.arange(1, T + 1))
         st["y"].extend(y[1:])
     return np.asarray(st["k"]), np.asarray(st["y"])
