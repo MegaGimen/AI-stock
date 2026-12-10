@@ -7,7 +7,8 @@
 ## 现在在做什么
 
 - **E1（已停止）**：Claude 自己选择下次唤醒时间。两个市场（seed 1、seed 2）各跑原路径和镜像路径（所有涨跌取反），共 4 个 run，各跑了 57–67 次唤醒、4–10 个模拟月。结论：四个都亏（−17% ~ −37%）。亏损几乎全部来自净仓位方向与大盘相反，它在镜像市场里押的方向也是镜像的，所以实际只相当于 2 次独立抽签。在其中两个 run 里，它的目标权重调整有明显的币层面追涨。
-- **E2（已暂停）**：强制每天 00:00 UTC 唤醒，波动率 ×1.5，看高频唤醒是否让它像散户一样交易得更多、亏得更多。run `d1` 跑了 11 天后暂停。
+- **E2（已停止）**：强制每天 00:00 UTC 唤醒，波动率 ×1.5。run `d1` 跑了 11 天后停止，没有对照。
+- **E3（进行中）**：同一个市场（seed 1），每个币波动率都设为 BTC 2018/2020/2021 高波动年份的实测均值 0.82（`tools/btc_vol.py`）。`d2` 强制每天唤醒，`c2` 自己选唤醒时间作对照，看高频唤醒是否让它交易得更多、亏得更多。
 
 ## 实验设计
 
@@ -52,7 +53,7 @@ docker build -t aistock-proxy docker/proxy
 # 新建并运行（不设结束时间；API 出错、runs/ 超过 10GB 或磁盘剩余 < 3GB 时自动停止）
 python3 sim/run.py s1 --init --seed 1
 python3 sim/run.py s1m --init --seed 1 --mirror
-python3 sim/run.py d1 --init --seed 1 --wake-mode daily --vol-scale 1.5
+python3 sim/run.py d2 --init --seed 1 --wake-mode daily --sigma-fixed 0.82   # 每个币波动 = BTC 高波动年份均值
 
 # 停止后续跑（去掉 --init）
 python3 sim/run.py s1
@@ -72,6 +73,7 @@ sim/
   names.py     虚构币名生成与去重
   run.py       沙箱调度：数据视图、容器启动、决策解析、止损、净值、轨迹保存
   analyze.py   行为指标（收益分解、目标权重追涨、处置效应等）
+tools/btc_vol.py  BTC 实测波动率（Binance 日线）
 docker/agent   agent 镜像（Python 数据栈 + libfaketime）
 docker/proxy   出口代理（换真 token、只连 api.anthropic.com）
 prompts/wake.md  每次唤醒的提示词模板

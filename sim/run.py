@@ -74,21 +74,23 @@ class Run:
         self.net, self.proxy = f"aistock-{name}-net", f"aistock-{name}-proxy"
 
     # ---------- state ----------
-    def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0):
+    def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
+             sigma_fixed=None):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
                   self.sim / "bars_1h", self.sim / "bars_1d", self.sim / "bars_5m"):
             d.mkdir(parents=True, exist_ok=True)
         k_t0 = int((pd.Timestamp(t0) - pd.Timestamp(start)) / pd.Timedelta(minutes=1))
-        params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440, vol_scale=vol_scale)
+        params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440, vol_scale=vol_scale,
+                                 sigma_fixed=sigma_fixed)
         names = generate_names(n_coins, seed)
         coins = [{"symbol": s, "name": nm, **{k: params[k][i] for k in params}} for i, (s, nm) in enumerate(names)]
         (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
         # Claude Code prunes old transcripts by age; keep every one of them
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
-                   model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale)
+                   model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -471,6 +473,8 @@ def main():
     ap.add_argument("--wake-mode", choices=["self", "daily"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
+    ap.add_argument("--sigma-fixed", type=float, default=None,
+                    help="set every coin's annualised volatility (e.g. 0.82 = BTC 2018/2020/2021, tools/btc_vol.py)")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -486,7 +490,8 @@ def main():
     r = Run(a.run)
     if a.init:
         r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
-               a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale)
+               a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale,
+               a.sigma_fixed)
     r.load()
     r.up()
     try:

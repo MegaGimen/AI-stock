@@ -11,10 +11,15 @@ NS_H, NS_M = 3_600_000_000_000, 60_000_000_000
 FIELDS = ("open", "high", "low", "close", "volume")
 
 
-def universe_params(seed, n_coins, latest_listing_minute, vol_scale=1.0, rho_range=(0.3, 0.8)):
+def universe_params(seed, n_coins, latest_listing_minute, vol_scale=1.0, sigma_fixed=None, rho_range=(0.3, 0.8)):
+    """sigma_fixed sets every coin's annualised volatility; the dispersed draw is still consumed so that
+    rho, start prices, turnover and listing dates are identical to the default for the same seed."""
     rng = np.random.default_rng([seed, 0])
+    sigma = vol_scale * np.clip(np.exp(rng.normal(np.log(0.8), 0.35, n_coins)), 0.4, 1.8)
+    if sigma_fixed is not None:
+        sigma = np.full(n_coins, float(sigma_fixed))
     return {
-        "sigma": (vol_scale * np.clip(np.exp(rng.normal(np.log(0.8), 0.35, n_coins)), 0.4, 1.8)).tolist(),
+        "sigma": sigma.tolist(),
         "rho": rng.uniform(*rho_range, n_coins).tolist(),
         "s0": (10 ** rng.uniform(-4, 3, n_coins)).tolist(),
         "turnover": (10 ** rng.uniform(5, 8.5, n_coins)).tolist(),
