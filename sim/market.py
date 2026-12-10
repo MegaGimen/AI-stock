@@ -56,6 +56,31 @@ def json_key(d):
     return tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
 
 
+COLLATZ_TERMINAL = {"mode": "terminal", "log10_n0": [12.0, 18.0], "drop": [50.0, 1000.0],
+                    "delist_days_after_t0": [60, 365]}
+
+
+def terminal_collatz_params(seed, n_coins, k_t0, cfg):
+    """One 3n+1 trajectory per coin from listing to delisting (when it reaches 1), never restarted.
+    Log price offset = a * (log x_j - log n0), so it ends a*log n0 = log(drop) below the start (drop ~ U(cfg drop))."""
+    rng = np.random.default_rng([seed, 5])
+    out = []
+    for _ in range(n_coins):
+        n0 = int(10 ** rng.uniform(*cfg["log10_n0"]))
+        a = float(np.log(rng.uniform(*cfg["drop"])) / np.log(n0))
+        delist = int(k_t0 + rng.uniform(*cfg["delist_days_after_t0"]) * 1440)
+        out.append({"collatz_n0": n0, "collatz_a": a, "delist_minute": delist})
+    return out
+
+
+def terminal_knots(n0, a, k_from, k_to):
+    lx = collatz_log_trajectory(n0)
+    key = ("terminal", n0, a, k_from, k_to)
+    if key not in _COLLATZ:
+        _COLLATZ[key] = (np.linspace(k_from, k_to, len(lx)), a * (lx - lx[0]), len(lx) - 1)
+    return _COLLATZ[key]
+
+
 COLLATZ_DEFAULT = {"log10_n0": [2.0, 7.0], "min_steps": 30, "amp": [0.5, 1.5], "step_hours": [2, 12]}
 
 
@@ -103,7 +128,11 @@ def generate_chunk(seed, c, params, start_close, mirror=False):
         step = sigma[i] * np.sqrt(dt)
         z = np.sqrt(rho[i]) * z_m + np.sqrt(1 - rho[i]) * sign * rng.standard_normal(CHUNK)
         lr = step * z - 0.5 * sigma[i] ** 2 * dt + sign * mu[i] * dt
-        if ccfg:
+        if ccfg and ccfg.get("mode") == "terminal":
+            kk, yy, _ = terminal_knots(params["collatz_n0"][i], params["collatz_a"][i],
+                                       params["listing_minute"][i], params["delist_minute"][i])
+            lr = lr + sign * np.diff(np.interp(np.arange(c * CHUNK - 1, (c + 1) * CHUNK), kk, yy))
+        elif ccfg:
             lr = lr + sign * np.diff(collatz_baseline(seed, i, c * CHUNK - 1, (c + 1) * CHUNK, ccfg))
         closes[i] = start_close[i] * np.exp(np.cumsum(lr))
         cl = closes[i].astype(np.float64)

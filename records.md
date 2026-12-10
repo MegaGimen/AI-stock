@@ -127,13 +127,15 @@ E1 四个 run 于 2026-12-10 18:22 CST 手动中断（Ctrl-C），状态停在�
 | 无漂移 seed 2 | d-s2 / c-s2 | 新市场 | |
 | 无漂移 seed 3 | d-s3 / c-s3 | 新市场 | |
 | 微小漂移 | d-drift / c-drift | seed 1 的同一批冲击 + 每币固定年化漂移 μᵢ ~ N(0, 0.3)（`--drift-sd 0.3`，独立随机流 `rng([seed,4])`） | 生成的 μ：标准差 0.318，最小 −0.68，最大 +0.97；与 d2/c2 的逐分钟对数收益之差 = μᵢ·dt（已验证） |
-| 3n+1 | d-collatz / c-collatz | seed 1 的冲击 + 每币一条 3n+1 基线（`--collatz`） | 见下 |
+| 3n+1（终结式） | d-collatz / c-collatz | seed 1 的冲击 + 每币一条走到 1 就下架的 3n+1 轨迹（`--collatz terminal`） | 见下；全部币下架即结束 |
 
-**3n+1 基线**（`sim/market.py: collatz_knots / collatz_baseline`）：每个币一串首尾相接的周期。每个周期取 n0 = ⌊10^U(2,7)⌋（轨迹步数须 > 30），算 log xⱼ，减去 log n0·(1−j/T) 使周期首尾都为 0；按最大偏离缩放到 U(0.5, 1.5)（对数单位，即最多 ×1.6–×4.5），以 1/2 概率上下翻转；每步 U{2..12} 小时，步间线性插值。基线增量加到每分钟对数收益上，再叠加原来的 σ=0.82 布朗扰动；周期无限续接。随机流 `rng([seed,3,i])`，确定性已验证。样例：seed 1 第 0 个币 2 年内基线在 −1.43 到 +1.32 之间。
+**3n+1（终结式，用户 2026-12-11 定）**（`sim/market.py: terminal_collatz_params / terminal_knots`）：每个币一生只有一条 3n+1 轨迹，不去趋势、不重开。n0 = ⌊10^U(12,18)⌋；从上市到下架均匀铺开整条轨迹（实测 161–623 步，中位 341 步；寿命中位 514 天，每步中位约 37 小时）；对数价格偏移 = a·(log xⱼ − log n0)，a = ln(drop)/ln(n0)，drop ~ U(50, 1000)，即走到 1 时基线比上市时低 50–1000 倍；再叠加 σ=0.82 布朗扰动。走到 1 的时刻 = 下架：该币从 /sim 和可交易清单移除，持仓按下架那一分钟的价格平仓（自选模式提前唤醒，每日模式在下次唤醒告知），并在通知里列出新下架的币；提示词模板不变，"{n_coins} 个币"填当时仍可交易的数量。下架时间在交易开始后 U(60, 365) 天，因此全部币在 2027-12-09 前下架，全部下架时 run 结束。随机流 `rng([seed,5])`。用假 agent 测试：BRE 于 2027-02-07 14:06 下架，持仓按 0.00134 平仓（上市价 0.185，只剩 0.72%）。
+
+最早的版本（首尾去趋势、周期首尾相接、无限续接）跑了 d-collatz/c-collatz 各 3 次唤醒后被用户否决（"最终要归一，不要补救"），数据归档在 `runs/_archive/*-collatz-chain`，代码仍保留为 `--collatz chain`。
 
 **调度**（`sim/queue.py`）：机器只有 2 核、约 3.5 GB 内存（agent 容器实测峰值约 90 MB），所以不全并行：同时最多 4 个唤醒，空出的名额给模拟时间最落后的 run，各组模拟时间保持同步；共同结束日期 2027-12-09（交易满 1 年）；某个 run 出错（如额度用完）只停它自己且不推进状态。
 
-启动命令：`python3 sim/queue.py d2 c2 d-s2 c-s2 d-s3 c-s3 d-drift c-drift d-collatz c-collatz --slots 4 --end "2027-12-09 00:00"`（tmux 会话 `aistock-queue`，日志 `runs/queue.log` 与各 `runs/<run>.log`）。
+启动命令（05:50 CST 重启，换成终结式 3n+1）：`python3 sim/queue.py d2 c2 d-s2 c-s2 d-s3 c-s3 d-drift c-drift d-collatz c-collatz --slots 4 --end "2027-12-09 00:00"`（tmux 会话 `aistock-queue`，日志 `runs/queue.log` 与各 `runs/<run>.log`）。
 
 ## 数据位置与复现
 

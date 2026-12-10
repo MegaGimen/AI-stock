@@ -17,7 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
-from market import COLLATZ_DEFAULT, NS_M, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
+from market import COLLATZ_DEFAULT, COLLATZ_TERMINAL, NS_M, terminal_collatz_params, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
 from names import generate as generate_names  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +86,9 @@ class Run:
                                  sigma_fixed=sigma_fixed, drift_sd=drift_sd)
         names = generate_names(n_coins, seed)
         coins = [{"symbol": s, "name": nm, **{k: params[k][i] for k in params}} for i, (s, nm) in enumerate(names)]
+        if collatz and collatz.get("mode") == "terminal":
+            for c, extra in zip(coins, terminal_collatz_params(seed, n_coins, k_t0, collatz)):
+                c.update(extra)
         (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
         # Claude Code prunes old transcripts by age; keep every one of them
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
@@ -105,6 +108,9 @@ class Run:
         params = {k: [c[k] for c in self.coins] for k in ("sigma", "rho", "s0", "turnover", "listing_minute")}
         params["mu"] = [c.get("mu", 0.0) for c in self.coins]
         params["collatz"] = cfg.get("collatz")
+        for key in ("collatz_n0", "collatz_a", "delist_minute"):
+            if all(key in c for c in self.coins):
+                params[key] = [c[key] for c in self.coins]
         self.t0_ns = pd.Timestamp(cfg["start"]).value
         self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"])
         return self.state
@@ -114,6 +120,11 @@ class Run:
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1, default=float))
         tmp.replace(self.host / "state.json")
         self.state = state
+
+    def tradable(self, k):
+        """Symbols that can be traded at minute k: listed, and not yet delisted (terminal 3n+1 markets)."""
+        return [c["symbol"] for c in self.coins
+                if c["listing_minute"] < k and (c.get("delist_minute") is None or k < c["delist_minute"])]
 
     def k_of(self, t):
         return int((pd.Timestamp(t).value - self.t0_ns) // NS_M)
@@ -137,8 +148,13 @@ class Run:
         fmt = "%.6g"
         hourly = self.mkt.hourly(h)
         rows = []
+        live = set(self.tradable(k))
         for i, c in enumerate(self.coins):
             s, hl = c["symbol"], c["listing_minute"] // 60
+            if s not in live:
+                for sub in ("bars_1d", "bars_1h", "bars_5m"):
+                    (self.sim / sub / f"{s}.csv").unlink(missing_ok=True)
+                continue
             hf = frame(hourly, i, hl, h, self.t0_ns)
             add_indicators(resample(hf, "1D")).to_csv(self.sim / "bars_1d" / f"{s}.csv", float_format=fmt,
                                                       index_label="time")
@@ -242,7 +258,7 @@ class Run:
             return None, {}, 24, "", ["没有找到 /out/decision.json，本次未交易，24 小时后再唤醒"]
         if not isinstance(raw, dict):
             return None, {}, 24, "", ["decision.json 不是合法的 JSON 对象，本次未交易，24 小时后再唤醒"]
-        listed = {c["symbol"] for c in self.coins if c["listing_minute"] < k}
+        listed = set(self.tradable(k))
         weights = None
         tg = raw.get("targets")
         if tg is not None:
@@ -330,6 +346,10 @@ class Run:
                 if cross.any():
                     j = int(np.argmax(cross))
                     hits.append((k + j, s, kind, float(row[j])))
+        for s, p in acct.pos.items():
+            dm = self.coins[self.sym_idx[s]].get("delist_minute")
+            if dm is not None and k <= dm - 1 < k_next:
+                hits.append((dm - 1, s, "delist", float(self.mkt.minutes(self.sym_idx[s], dm - 1, dm)[0])))
         best = {}
         for h in sorted(hits):
             best.setdefault(h[1], h)
@@ -364,7 +384,7 @@ class Run:
                   .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
                   .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
                   .replace("{cash0}", f"{cfg['cash']:.2f}")
-                  .replace("{n_coins}", str(cfg["n_coins"])).replace("{t0}", ts(cfg["t0"]))
+                  .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))
                   .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
         wake_no = st["wake_no"] + 1
         t_start = time.time()
@@ -425,7 +445,7 @@ class Run:
         if hits:
             # self-paced: wake at the hour after the first trigger; daily: keep the fixed schedule
             k_wake = k_next if daily else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
-            labels = {"stop_loss": "止损", "take_profit": "止盈"}
+            labels = {"stop_loss": "止损", "take_profit": "止盈", "delist": "下架"}
             done_ = []
             for j, s, kind, px in hits:
                 if j >= k_wake:
@@ -459,9 +479,14 @@ class Run:
                 t_next = self.time_of(end_min)
                 break
         self.append_csv("equity_1h.csv", rows)
-        st.update(t=str(t_next), reason=reason, notice="- 上次决策的问题：" + "；".join(problems) if problems else "",
+        gone = sorted(set(self.tradable(k)) - set(self.tradable(k_next)))
+        notice = "- 上次决策的问题：" + "；".join(problems) if problems else ""
+        if gone:
+            notice += ("\n" if notice else "") + "- 自上次唤醒以来已下架、不再交易的币：" + "、".join(gone)
+        all_gone = not self.tradable(k_next)
+        st.update(t=str(t_next), reason=reason, notice=notice,
                   wake_no=wake_no, account=acct.to_dict(),
-                  done=bool(acct.liquidated or (end is not None and t_next >= end)))
+                  done=bool(acct.liquidated or all_gone or (end is not None and t_next >= end)))
         self.save(st)
         self.mkt.prune_minutes(self.k_of(t_next) - KEEP_MINUTES)
         return wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta
@@ -480,7 +505,9 @@ def main():
                     help="set every coin's annualised volatility (e.g. 0.82 = BTC 2018/2020/2021, tools/btc_vol.py)")
     ap.add_argument("--drift-sd", type=float, default=0.0,
                     help="per-coin constant annual drift ~ N(0, drift_sd), e.g. 0.3")
-    ap.add_argument("--collatz", action="store_true", help="add a chained 3n+1 baseline to every coin's log price")
+    ap.add_argument("--collatz", choices=["chain", "terminal"], default=None,
+                    help="chain: detrended 3n+1 cycles chained forever; terminal: one 3n+1 trajectory per coin, "
+                         "delisted when it reaches 1, run ends when every coin is delisted")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -497,7 +524,8 @@ def main():
     if a.init:
         r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
                a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale,
-               a.sigma_fixed, a.drift_sd, COLLATZ_DEFAULT if a.collatz else None)
+               a.sigma_fixed, a.drift_sd,
+               {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz))
     r.load()
     r.up()
     try:
