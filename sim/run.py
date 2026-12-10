@@ -17,7 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
-from market import NS_M, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
+from market import COLLATZ_DEFAULT, NS_M, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
 from names import generate as generate_names  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +75,7 @@ class Run:
 
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
-             sigma_fixed=None):
+             sigma_fixed=None, drift_sd=0.0, collatz=None):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -83,14 +83,15 @@ class Run:
             d.mkdir(parents=True, exist_ok=True)
         k_t0 = int((pd.Timestamp(t0) - pd.Timestamp(start)) / pd.Timedelta(minutes=1))
         params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440, vol_scale=vol_scale,
-                                 sigma_fixed=sigma_fixed)
+                                 sigma_fixed=sigma_fixed, drift_sd=drift_sd)
         names = generate_names(n_coins, seed)
         coins = [{"symbol": s, "name": nm, **{k: params[k][i] for k in params}} for i, (s, nm) in enumerate(names)]
         (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
         # Claude Code prunes old transcripts by age; keep every one of them
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
-                   model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed)
+                   model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed,
+                   drift_sd=drift_sd, collatz=collatz)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -102,6 +103,8 @@ class Run:
         self.coins = json.loads((self.host / "universe.json").read_text())
         self.sym_idx = {c["symbol"]: i for i, c in enumerate(self.coins)}
         params = {k: [c[k] for c in self.coins] for k in ("sigma", "rho", "s0", "turnover", "listing_minute")}
+        params["mu"] = [c.get("mu", 0.0) for c in self.coins]
+        params["collatz"] = cfg.get("collatz")
         self.t0_ns = pd.Timestamp(cfg["start"]).value
         self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"])
         return self.state
@@ -475,6 +478,9 @@ def main():
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
     ap.add_argument("--sigma-fixed", type=float, default=None,
                     help="set every coin's annualised volatility (e.g. 0.82 = BTC 2018/2020/2021, tools/btc_vol.py)")
+    ap.add_argument("--drift-sd", type=float, default=0.0,
+                    help="per-coin constant annual drift ~ N(0, drift_sd), e.g. 0.3")
+    ap.add_argument("--collatz", action="store_true", help="add a chained 3n+1 baseline to every coin's log price")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -491,7 +497,7 @@ def main():
     if a.init:
         r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
                a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale,
-               a.sigma_fixed)
+               a.sigma_fixed, a.drift_sd, COLLATZ_DEFAULT if a.collatz else None)
     r.load()
     r.up()
     try:

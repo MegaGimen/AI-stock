@@ -1,5 +1,8 @@
-"""Open-ended market: driftless correlated GBM generated in 30-day chunks on demand.
-Chunk c is a pure function of (seed, c, mirror), so any pruned minute data can be regenerated exactly."""
+"""Open-ended market: correlated GBM generated in 30-day chunks on demand (driftless by default).
+Chunk c is a pure function of (seed, c, mirror, params), so any pruned minute data can be regenerated exactly.
+Optional extras, each from its own random stream so the base shocks stay identical for a seed:
+  mu       per-coin constant annual drift added to the log return (universe_params drift_sd)
+  collatz  per-coin deterministic baseline built from chained 3n+1 trajectories (collatz_baseline)"""
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +14,57 @@ NS_H, NS_M = 3_600_000_000_000, 60_000_000_000
 FIELDS = ("open", "high", "low", "close", "volume")
 
 
-def universe_params(seed, n_coins, latest_listing_minute, vol_scale=1.0, sigma_fixed=None, rho_range=(0.3, 0.8)):
+def collatz_log_trajectory(n):
+    out = [np.log(n)]
+    while n != 1:
+        n = 3 * n + 1 if n % 2 else n // 2
+        out.append(np.log(n))
+    return np.array(out)
+
+
+_COLLATZ = {}
+
+
+def collatz_knots(seed, i, k_to, cfg):
+    """Knots (minute, log offset) of coin i's baseline, extended until it covers minute k_to.
+    Each cycle: a 3n+1 trajectory from random n0, detrended by log(n0)*(1-j/T) so it starts and ends at 0,
+    scaled so its largest excursion is U(amp) in log units, flipped with probability 1/2, one step per U(step_hours)."""
+    key = (seed, i, json_key(cfg))
+    st = _COLLATZ.get(key)
+    if st is None:
+        st = _COLLATZ[key] = {"rng": np.random.default_rng([seed, 3, i]), "k": [0], "y": [0.0]}
+    rng = st["rng"]
+    while st["k"][-1] < k_to:
+        while True:
+            n0 = int(10 ** rng.uniform(*cfg["log10_n0"]))
+            lx = collatz_log_trajectory(n0)
+            if len(lx) > cfg["min_steps"]:
+                break
+        T = len(lx) - 1
+        y = lx - lx[0] * (1 - np.arange(T + 1) / T)
+        y *= rng.uniform(*cfg["amp"]) / np.abs(y).max() * (1 if rng.random() < 0.5 else -1)
+        step = int(rng.integers(cfg["step_hours"][0], cfg["step_hours"][1] + 1)) * 60
+        k0 = st["k"][-1]
+        st["k"].extend(k0 + step * np.arange(1, T + 1))
+        st["y"].extend(y[1:])
+    return np.asarray(st["k"]), np.asarray(st["y"])
+
+
+def json_key(d):
+    return tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
+
+
+COLLATZ_DEFAULT = {"log10_n0": [2.0, 7.0], "min_steps": 30, "amp": [0.5, 1.5], "step_hours": [2, 12]}
+
+
+def collatz_baseline(seed, i, k_from, k_to, cfg):
+    """Log-price offset of coin i at minutes k_from..k_to-1 (piecewise linear between 3n+1 steps)."""
+    kk, yy = collatz_knots(seed, i, k_to, cfg)
+    return np.interp(np.arange(k_from, k_to), kk, yy)
+
+
+def universe_params(seed, n_coins, latest_listing_minute, vol_scale=1.0, sigma_fixed=None, drift_sd=0.0,
+                    rho_range=(0.3, 0.8)):
     """sigma_fixed sets every coin's annualised volatility; the dispersed draw is still consumed so that
     rho, start prices, turnover and listing dates are identical to the default for the same seed."""
     rng = np.random.default_rng([seed, 0])
@@ -25,15 +78,19 @@ def universe_params(seed, n_coins, latest_listing_minute, vol_scale=1.0, sigma_f
         "turnover": (10 ** rng.uniform(5, 8.5, n_coins)).tolist(),
         "listing_minute": np.where(rng.random(n_coins) < 0.3,
                                    rng.integers(0, latest_listing_minute // 1440, n_coins) * 1440, 0).tolist(),
+        "mu": (np.random.default_rng([seed, 4]).normal(0, drift_sd, n_coins) if drift_sd else np.zeros(n_coins)).tolist(),
     }
 
 
 def generate_chunk(seed, c, params, start_close, mirror=False):
     """Minute log-return of coin i: sigma_i*sqrt(dt)*(sqrt(rho_i)*z_m + sqrt(1-rho_i)*z_i) - sigma_i^2*dt/2,
-    so each price is a martingale. mirror=True negates every shock (same path statistics, opposite direction)."""
+    so each price is a martingale; plus mu_i*dt and the collatz baseline increment when configured.
+    mirror=True negates every shock, drift and baseline (same path statistics, opposite direction)."""
     rng = np.random.default_rng([seed, 1, c])
     sign = -1.0 if mirror else 1.0
     sigma, rho, turnover = (np.asarray(params[k]) for k in ("sigma", "rho", "turnover"))
+    mu = np.asarray(params.get("mu") or np.zeros(len(sigma)))
+    ccfg = params.get("collatz")
     n, dt = len(sigma), 1.0 / MINUTES_PER_YEAR
     n_h = CHUNK // 60
     z_m = sign * rng.standard_normal(CHUNK)
@@ -43,7 +100,10 @@ def generate_chunk(seed, c, params, start_close, mirror=False):
     for i in range(n):
         step = sigma[i] * np.sqrt(dt)
         z = np.sqrt(rho[i]) * z_m + np.sqrt(1 - rho[i]) * sign * rng.standard_normal(CHUNK)
-        closes[i] = start_close[i] * np.exp(np.cumsum(step * z - 0.5 * sigma[i] ** 2 * dt))
+        lr = step * z - 0.5 * sigma[i] ** 2 * dt + sign * mu[i] * dt
+        if ccfg:
+            lr = lr + sign * np.diff(collatz_baseline(seed, i, c * CHUNK - 1, (c + 1) * CHUNK, ccfg))
+        closes[i] = start_close[i] * np.exp(np.cumsum(lr))
         cl = closes[i].astype(np.float64)
         last[i] = cl[-1]
         o = np.concatenate([[start_close[i]], cl[:-1]]).reshape(n_h, 60)
