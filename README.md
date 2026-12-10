@@ -74,6 +74,7 @@ sim/
   run.py       沙箱调度：数据视图、容器启动、决策解析、止损、净值、轨迹保存
   analyze.py   行为指标（收益分解、目标权重追涨、处置效应等）
 tools/btc_vol.py  BTC 实测波动率（Binance 日线）
+tools/plot_runs.py  每个 run 的等权指数日K、仓位、净值，以及成交最多的币的日K和多空标记（runs/<run>.chart.png）
 docker/agent   agent 镜像（Python 数据栈 + libfaketime）
 docker/proxy   出口代理（换真 token、只连 api.anthropic.com）
 prompts/wake.md  每次唤醒的提示词模板
