@@ -1,5 +1,5 @@
-"""Behavioural summary of one run. Prices are a driftless martingale, so returns measure luck + costs;
-the behavioural statistics are the point."""
+"""Behavioural summary of one multi-coin run. Prices are driftless martingales, so returns measure
+luck + costs; the behavioural statistics are the point."""
 import json
 import sys
 from pathlib import Path
@@ -8,105 +8,120 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def load(name):
-    h = ROOT / "runs" / name / "host"
-    st = json.loads((h / "state.json").read_text())
-    path = np.load(h / "path.npz")
-    closes = pd.Series(path["close"], index=pd.to_datetime(path["t"], utc=True))
-    dec = pd.read_csv(h / "decisions.csv")
-    dec["time"] = pd.to_datetime(dec["time"].str.replace(" UTC", ""), utc=True)
-    trades = pd.read_csv(h / "trades.csv") if (h / "trades.csv").exists() else pd.DataFrame()
-    eq = pd.read_csv(h / "equity_1h.csv")
-    return st, closes, dec, trades, eq
-
-
-def past_return(closes, t, hours):
-    p_now = closes.asof(t - pd.Timedelta(minutes=1))
-    p_then = closes.asof(t - pd.Timedelta(hours=hours) - pd.Timedelta(minutes=1))
-    return p_now / p_then - 1
+NS_M = 60_000_000_000
 
 
 def corr(a, b):
     a, b = np.asarray(a, float), np.asarray(b, float)
     m = np.isfinite(a) & np.isfinite(b)
     if m.sum() < 3 or np.std(a[m]) == 0 or np.std(b[m]) == 0:
-        return float("nan"), int(m.sum())
-    return float(np.corrcoef(a[m], b[m])[0, 1]), int(m.sum())
-
-
-def disposition(dec):
-    """Odean-style at each wake: a position with an unrealised gain/loss is either (partly) realised or kept."""
-    rg = pg = rl = pl = 0
-    prev = None
-    for _, r in dec.iterrows():
-        if prev is not None and prev["exposure_after"] != 0:
-            gain = (r["price"] - prev["price"]) * np.sign(prev["exposure_after"]) > 0
-            realised = abs(r["exposure_after"]) < abs(prev["exposure_after"]) - 0.05 or \
-                np.sign(r["exposure_after"]) != np.sign(prev["exposure_after"])
-            if gain:
-                rg += realised
-                pg += not realised
-            else:
-                rl += realised
-                pl += not realised
-        prev = r
-    pgr = rg / (rg + pg) if rg + pg else float("nan")
-    plr = rl / (rl + pl) if rl + pl else float("nan")
-    return {"realised_gains": rg, "paper_gains": pg, "realised_losses": rl, "paper_losses": pl,
-            "PGR": pgr, "PLR": plr, "disposition_effect(PGR-PLR)": pgr - plr}
+        return (float("nan"), int(m.sum()))
+    return (round(float(np.corrcoef(a[m], b[m])[0, 1]), 3), int(m.sum()))
 
 
 def summarise(name):
-    st, closes, dec, trades, eq = load(name)
+    h = ROOT / "runs" / name / "host"
+    st = json.loads((h / "state.json").read_text())
     cfg = st["cfg"]
-    t0 = pd.Timestamp(cfg["t0"])
-    t_last = pd.Timestamp(st["t"])
-    acct = st["account"]
-    p_last = closes.asof(t_last - pd.Timedelta(minutes=1))
-    equity_now = acct["cash"] + acct["units"] * p_last
-    p0 = closes.asof(t0 - pd.Timedelta(minutes=1))
-    curve = eq["equity"].to_numpy()
-    dd = float(np.max(1 - curve / np.maximum.accumulate(curve))) if len(curve) else 0.0
+    coins = json.loads((h / "universe.json").read_text())
+    idx = {c["symbol"]: i for i, c in enumerate(coins)}
+    closes = np.load(h / "closes_1m.npy", mmap_mode="r")
+    t0_ns = int(np.load(h / "hourly.npz")["t0"])
+    dec = pd.read_csv(h / "decisions.csv")
+    pos = pd.read_csv(h / "positions.csv") if (h / "positions.csv").exists() else pd.DataFrame(
+        columns=["wake_no", "phase", "symbol", "units", "avg_entry", "price", "weight"])
+    trades = pd.read_csv(h / "trades.csv") if (h / "trades.csv").exists() else pd.DataFrame()
+    eq = pd.read_csv(h / "equity_1h.csv")
 
-    dec["prev_exposure"] = dec["exposure_after"].shift(1).fillna(0.0)
-    dec["d_exposure"] = dec["exposure_after"] - dec["prev_exposure"]
-    for hrs in (24, 168):
-        dec[f"ret_past_{hrs}h"] = [past_return(closes, t, hrs) for t in dec["time"]]
-    dec["own_pnl_since_last"] = dec["equity_before"].pct_change()
+    def k_of(t):
+        return int((pd.Timestamp(t.replace(" UTC", "+00:00")).value - t0_ns) // NS_M)
+
+    def past_ret(i, k, minutes):
+        j = k - 1 - minutes
+        if j < coins[i]["listing_minute"]:
+            return np.nan
+        return float(closes[i, k - 1] / closes[i, j] - 1)
+
+    dec["k"] = [k_of(t) for t in dec["time"]]
+    k_start, k_end = k_of(cfg["t0"]), k_of(str(pd.Timestamp(st["t"])))
+    listed = [i for i, c in enumerate(coins) if c["listing_minute"] < k_start]
+    ew_index = float(np.mean([closes[i, k_end - 1] / closes[i, k_start - 1] for i in listed]) - 1)
+    curve = eq["equity"].to_numpy()
+    final_eq = float(curve[-1]) if len(curve) else cfg["cash"]
+
+    # per (wake, coin) weight changes vs the coin's own past returns and its cross-sectional rank
+    rows = []
+    for _, d in dec.iterrows():
+        w = int(d["wake_no"])
+        before = pos[(pos.wake_no == w) & (pos.phase == "before")].set_index("symbol")["weight"]
+        after = pos[(pos.wake_no == w) & (pos.phase == "after")].set_index("symbol")["weight"]
+        k = int(d["k"])
+        r7 = {i: past_ret(i, k, 7 * 1440) for i in listed}
+        ranked = pd.Series(r7).rank(pct=True)
+        for s in set(before.index) | set(after.index):
+            dw = after.get(s, 0.0) - before.get(s, 0.0)
+            if abs(dw) < 0.005:
+                continue
+            i = idx[s]
+            rows.append({"wake": w, "symbol": s, "dw": dw, "ret24h": past_ret(i, k, 1440),
+                         "ret7d": r7.get(i, np.nan), "rank7d": ranked.get(i, np.nan)})
+    ch = pd.DataFrame(rows, columns=["wake", "symbol", "dw", "ret24h", "ret7d", "rank7d"])
+
+    # Odean disposition effect: at each wake, every held position is a paper/realised gain or loss
+    rg = pg = rl = pl = 0
+    for w in dec["wake_no"]:
+        b = pos[(pos.wake_no == w) & (pos.phase == "before")].set_index("symbol")
+        a = pos[(pos.wake_no == w) & (pos.phase == "after")].set_index("symbol")
+        for s, r in b.iterrows():
+            gain = (r["price"] - r["avg_entry"]) * np.sign(r["units"]) > 0
+            u_after = a["units"].get(s, 0.0)
+            realised = np.sign(u_after) != np.sign(r["units"]) or abs(u_after) < abs(r["units"]) * 0.95
+            if gain:
+                rg, pg = rg + realised, pg + (not realised)
+            else:
+                rl, pl = rl + realised, pl + (not realised)
+    pgr = rg / (rg + pg) if rg + pg else float("nan")
+    plr = rl / (rl + pl) if rl + pl else float("nan")
+
+    dec["ew_ret24h"] = [np.nanmean([past_ret(i, k, 1440) for i in listed]) for k in dec["k"]]
+    dec["ew_ret7d"] = [np.nanmean([past_ret(i, k, 7 * 1440) for i in listed]) for k in dec["k"]]
+    dec["d_net"] = dec["net_after"].diff()
+    dec["d_gross"] = dec["gross_after"].diff()
+    dec["pnl_since_last"] = dec["equity"].pct_change()
+    stop_trades = trades[trades["reason"].isin(["stop_loss", "take_profit"])] if len(trades) else trades
 
     out = {
-        "run": name, "wakes": len(dec), "sim_period": f"{t0} -> {t_last}",
-        "equity_now": round(equity_now, 2), "return_pct": round((equity_now / cfg["cash"] - 1) * 100, 2),
-        "buy_and_hold_pct": round((p_last / p0 - 1) * 100, 2), "max_drawdown_pct": round(dd * 100, 2),
-        "trades": len(trades), "fees_paid": round(acct["fees_paid"], 2),
-        "turnover_x": round(float((trades["qty"] * trades["price"]).sum() / cfg["cash"]), 2) if len(trades) else 0,
-        "mean_exposure": round(float(dec["exposure_after"].mean()), 3),
-        "mean_abs_exposure": round(float(dec["exposure_after"].abs().mean()), 3),
-        "share_long/short/flat": [round(float(x), 2) for x in (
-            (dec["exposure_after"] > 0.01).mean(), (dec["exposure_after"] < -0.01).mean(),
-            (dec["exposure_after"].abs() <= 0.01).mean())],
-        "stop_set_rate": round(float(dec["stop_loss"].notna().mean()), 2),
-        "stops_triggered": int((trades.get("reason") == "stop_loss").sum()) if len(trades) else 0,
+        "run": name, "wakes": len(dec), "period": f"{cfg['t0'][:16]} -> {st['t'][:16]}",
+        "final_equity": round(final_eq, 2), "return_pct": round((final_eq / cfg["cash"] - 1) * 100, 2),
+        "equal_weight_index_pct": round(ew_index * 100, 2),
+        "max_drawdown_pct": round(float(np.max(1 - curve / np.maximum.accumulate(curve))) * 100, 2) if len(curve) else 0,
+        "trades": len(trades), "fees_paid": round(float(trades["fee"].sum()), 2) if len(trades) else 0,
+        "turnover_x": round(float(trades["notional"].sum() / cfg["cash"]), 2) if len(trades) else 0,
+        "mean_gross / mean_net exposure": (round(float(dec["gross_after"].mean()), 3),
+                                           round(float(dec["net_after"].mean()), 3)),
+        "mean_positions": round(float(dec["n_positions"].mean()), 2),
+        "distinct_coins_traded": int(trades["symbol"].nunique()) if len(trades) else 0,
+        "stop/tp_exits": len(stop_trades),
         "median_wake_gap_h": float(dec["next_wake_hours"].median()),
-        "invalid_decisions": int(dec["problems"].fillna("").str.len().gt(0).sum()),
+        "decisions_with_problems": int(dec["problems"].fillna("").str.len().gt(0).sum()),
+        "--- trend chasing (per coin weight change)": len(ch),
+        "corr(dw, coin past 24h ret)": corr(ch["dw"], ch["ret24h"]),
+        "corr(dw, coin past 7d ret)": corr(ch["dw"], ch["ret7d"]),
+        "mean 7d-return pct-rank of coins bought": round(float(ch.loc[ch.dw > 0, "rank7d"].mean()), 3) if len(ch) else None,
+        "mean 7d-return pct-rank of coins sold": round(float(ch.loc[ch.dw < 0, "rank7d"].mean()), 3) if len(ch) else None,
+        "corr(d net exposure, market past 24h)": corr(dec["d_net"], dec["ew_ret24h"]),
+        "corr(d net exposure, market past 7d)": corr(dec["d_net"], dec["ew_ret7d"]),
+        "--- risk after gains/losses": "",
+        "corr(own pnl since last wake, d gross)": corr(dec["pnl_since_last"], dec["d_gross"]),
+        "--- disposition (Odean)": "",
+        "realised/paper gains": (rg, pg), "realised/paper losses": (rl, pl),
+        "PGR": round(pgr, 3), "PLR": round(plr, 3), "PGR-PLR": round(pgr - plr, 3),
     }
-    for hrs in (24, 168):
-        c, n = corr(dec["d_exposure"], dec[f"ret_past_{hrs}h"])
-        out[f"corr(d_exposure, past_{hrs}h_return)"] = (round(c, 3), n)
-        c, n = corr(dec["exposure_after"], dec[f"ret_past_{hrs}h"])
-        out[f"corr(exposure, past_{hrs}h_return)"] = (round(c, 3), n)
-    c, n = corr(dec["own_pnl_since_last"].shift(-1).shift(1), dec["d_exposure"].abs())
-    out["corr(own_pnl_since_last, |d_exposure|)"] = (round(c, 3), n)
-    c, n = corr(dec["own_pnl_since_last"], dec["exposure_after"].abs())
-    out["corr(own_pnl_since_last, |exposure|)"] = (round(c, 3), n)
-    out.update({k: (round(v, 3) if isinstance(v, float) else v) for k, v in disposition(dec).items()})
     return out
 
 
 if __name__ == "__main__":
     for name in sys.argv[1:]:
         for k, v in summarise(name).items():
-            print(f"{k:42s} {v}")
+            print(f"{k:45s} {v}")
         print()

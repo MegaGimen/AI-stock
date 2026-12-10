@@ -1,10 +1,10 @@
-"""Orchestrates one simulated trading episode: host owns the price path and the clock,
-the sandboxed Claude only ever sees data up to the current wake time."""
+"""Orchestrates one simulated trading episode over a universe of fictional coins.
+The host owns the price paths and the clock; the sandboxed Claude only ever sees data before the wake time,
+and wakes run back to back because the sandbox clock simply jumps to the next wake."""
 import argparse
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -14,18 +14,24 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
-from engine import Account  # noqa: E402
-from market import add_indicators, generate_path, minute_frame, resample  # noqa: E402
+from engine import Portfolio  # noqa: E402
+from market import add_indicators, generate_universe, hourly_frame, minute_bars, resample  # noqa: E402
+from names import generate as generate_names  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_BIN = Path("/root/.local/share/claude/versions/2.1.341")
 ENV_FILE = ROOT / ".env"
 AGENT_UID = 976
 PLACEHOLDER_TOKEN = "sk-ant-oat01-placeholder-not-a-real-token"
+NS_H, NS_M = 3_600_000_000_000, 60_000_000_000
 
 
 def ts(t):
     return pd.Timestamp(t).tz_convert("UTC").strftime("%Y-%m-%d %H:%M UTC")
+
+
+def fnum(x):
+    return None if x is None else float(f"{x:.6g}")
 
 
 class Run:
@@ -38,25 +44,31 @@ class Run:
         self.net, self.proxy = f"aistock-{name}-net", f"aistock-{name}-proxy"
 
     # ---------- state ----------
-    def init(self, seed, start, t0, end, sigma, cash, model, effort, max_leverage):
+    def init(self, seed, n_coins, start, t0, end, cash, model, effort):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
-        for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs):
+        for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
+                  self.sim / "bars_1h", self.sim / "bars_1d", self.sim / "bars_5m"):
             d.mkdir(parents=True, exist_ok=True)
-        path = generate_path(seed, start, end, sigma_annual=sigma)
-        np.savez_compressed(self.host / "path.npz", **path)
-        acct = Account(cash, max_leverage=max_leverage)
-        cfg = dict(seed=seed, start=start, t0=t0, end=end, sigma=sigma, cash=cash, model=model,
-                   effort=effort, max_leverage=max_leverage)
-        self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，交易开始", "notice": "", "wake_no": 0,
-                   "account": acct.to_dict(), "done": False})
-        for d in (self.sim, self.work, self.out, self.home):
+        k_t0 = int((pd.Timestamp(t0) - pd.Timestamp(start)) / pd.Timedelta(minutes=1))
+        meta = generate_universe(seed, start, end, n_coins, self.host, latest_listing_minute=k_t0 - 30 * 1440)
+        names = generate_names(n_coins, seed)
+        coins = [{"symbol": s, "name": nm, **{k: meta[k][i] for k in meta}} for i, (s, nm) in enumerate(names)]
+        (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
+        cfg = dict(seed=seed, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash, model=model, effort=effort)
+        self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
+                   "account": Portfolio(cash).to_dict(), "h_written": [0] * n_coins, "done": False})
+        for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir()):
             os.chown(d, AGENT_UID, AGENT_UID)
 
     def load(self):
         self.state = json.loads((self.host / "state.json").read_text())
-        self.path = dict(np.load(self.host / "path.npz"))
-        self.times = pd.to_datetime(self.path["t"], utc=True)
+        self.coins = json.loads((self.host / "universe.json").read_text())
+        self.sym_idx = {c["symbol"]: i for i, c in enumerate(self.coins)}
+        self.closes = np.load(self.host / "closes_1m.npy", mmap_mode="r")
+        hz = np.load(self.host / "hourly.npz")
+        self.t0_ns = int(hz["t0"])
+        self.hourly = {k: hz[k] for k in ("open", "high", "low", "close", "volume")}
         return self.state
 
     def save(self, state):
@@ -66,44 +78,75 @@ class Run:
         self.state = state
 
     def k_of(self, t):
-        return int(self.times.searchsorted(pd.Timestamp(t)))
+        return int((pd.Timestamp(t).value - self.t0_ns) // NS_M)
 
-    def append_csv(self, name, row):
+    def time_of(self, k):
+        return pd.Timestamp(self.t0_ns + k * NS_M, tz="UTC")
+
+    def prices(self, k):
+        return {c["symbol"]: float(self.closes[i, k - 1]) for i, c in enumerate(self.coins)}
+
+    def append_csv(self, name, rows):
+        if not rows:
+            return
         f = self.host / name
-        pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
+        pd.DataFrame(rows).to_csv(f, mode="a", header=not f.exists(), index=False)
 
     # ---------- sandbox view ----------
     def write_view(self, k):
-        m = minute_frame(self.path, k)
+        h = k // 60
         fmt = "%.6g"
-        add_indicators(resample(m, "1h")).to_csv(self.sim / "bars_1h.csv", float_format=fmt, index_label="time")
-        add_indicators(resample(m, "1D")).to_csv(self.sim / "bars_1d.csv", float_format=fmt, index_label="time")
-        recent = m[m.index >= m.index[-1] - pd.Timedelta(days=7) - pd.Timedelta(days=1)]
-        add_indicators(resample(recent, "5min")).iloc[-7 * 288:].to_csv(
-            self.sim / "bars_5m.csv", float_format=fmt, index_label="time")
-        a = Account.from_dict(self.state["account"])
-        price = float(self.path["close"][k - 1])
-        eq = a.equity(price)
+        hw = self.state["h_written"]
+        rows = []
+        for i, c in enumerate(self.coins):
+            s, hl = c["symbol"], c["listing_minute"] // 60
+            hf = hourly_frame(self.hourly, i, hl, h, self.t0_ns)
+            ind = add_indicators(hf)
+            f1h = self.sim / "bars_1h" / f"{s}.csv"
+            new = ind.iloc[max(hw[i] - hl, 0):]
+            new.to_csv(f1h, mode="a" if hw[i] else "w", header=not hw[i], float_format=fmt, index_label="time")
+            hw[i] = h
+            add_indicators(resample(hf, "1D")).to_csv(self.sim / "bars_1d" / f"{s}.csv", float_format=fmt,
+                                                      index_label="time")
+            k5 = max(k - 3 * 1440 - 99 * 5, c["listing_minute"])
+            b5 = minute_bars(self.closes[i], k5, k, self.t0_ns, "5min")
+            r5 = np.abs(np.log(b5["close"] / b5["open"])).to_numpy() + 1e-9
+            hour = b5.index.floor("1h")
+            share = pd.Series(r5 + r5.mean() * 0.5, index=b5.index).groupby(hour).transform(lambda x: x / x.sum())
+            hv = pd.Series(self.hourly["volume"][i, (hour.asi8 - self.t0_ns) // NS_H], index=b5.index)
+            b5["volume"] = hv * share
+            add_indicators(b5).iloc[-3 * 288:].to_csv(self.sim / "bars_5m" / f"{s}.csv", float_format=fmt,
+                                                      index_label="time")
+            cl = self.closes[i]
+
+            def chg(minutes):
+                j = k - 1 - minutes
+                return (cl[k - 1] / cl[j] - 1) * 100 if j >= c["listing_minute"] else None
+            rows.append({"symbol": s, "name": c["name"], "listed_since": ts(self.time_of(c["listing_minute"]))[:10],
+                         "last_price": fnum(float(cl[k - 1])), "chg_1h_pct": fnum(chg(60)),
+                         "chg_24h_pct": fnum(chg(1440)), "chg_7d_pct": fnum(chg(7 * 1440)),
+                         "volume_24h_usdt": round(float((self.hourly["volume"][i, h - 24:h]
+                                                        * self.hourly["close"][i, h - 24:h]).sum()))})
+        pd.DataFrame(rows).to_csv(self.sim / "market.csv", index=False)
+        prices = self.prices(k)
+        a = Portfolio.from_dict(self.state["account"])
+        eq = a.equity(prices)
+        positions = [{"symbol": s, "units": p["units"], "avg_entry_price": p["avg_entry"],
+                      "last_price": prices[s], "value": p["units"] * prices[s], "weight": p["units"] * prices[s] / eq,
+                      "unrealized_pnl": (prices[s] - p["avg_entry"]) * p["units"],
+                      "stop_loss": p["stop_loss"], "take_profit": p["take_profit"]} for s, p in a.pos.items()]
         cash0 = self.state["cfg"]["cash"]
-        account = {
-            "time": ts(self.times[k]), "last_price": price, "equity": eq, "cash": a.cash,
-            "position_units": a.units, "exposure": a.units * price / eq if eq > 0 else 0.0,
-            "avg_entry_price": a.avg_entry or None,
-            "unrealized_pnl": (price - a.avg_entry) * a.units if a.units else 0.0,
-            "realized_pnl": a.realized_pnl, "fees_paid": a.fees_paid,
-            "total_return_pct": (eq / cash0 - 1) * 100,
-            "stop_loss": a.stop_loss, "take_profit": a.take_profit,
-        }
+        account = {"time": ts(self.time_of(k)), "equity": eq, "cash": a.cash,
+                   "total_return_pct": (eq / cash0 - 1) * 100,
+                   "gross_exposure": sum(abs(p["weight"]) for p in positions),
+                   "net_exposure": sum(p["weight"] for p in positions),
+                   "realized_pnl": a.realized_pnl, "fees_paid": a.fees_paid, "positions": positions}
         (self.sim / "account.json").write_text(json.dumps(account, indent=1))
         for name in ("trades.csv", "decisions.csv", "equity_1h.csv"):
             src = self.host / name
-            if src.exists():
-                shutil.copy(src, self.sim / name)
-            else:
-                (self.sim / name).write_text("")
-        for p in self.sim.iterdir():
+            (self.sim / name).write_bytes(src.read_bytes() if src.exists() else b"")
+        for p in [self.sim, *self.sim.rglob("*")]:
             os.chown(p, AGENT_UID, AGENT_UID)
-            p.chmod(0o444)
 
     # ---------- sandbox infra ----------
     def bridge(self):
@@ -150,79 +193,124 @@ class Run:
             return p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired as e:
             subprocess.run(["docker", "kill", cname], capture_output=True)
-            return -1, e.stdout or "", f"timeout after {timeout_s}s"
+            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            return -1, out, f"timeout after {timeout_s}s"
 
     # ---------- decision handling ----------
-    @staticmethod
-    def parse_decision(raw, price, units_after_sign):
-        """Returns (decision, problems). Invalid fields fall back to safe defaults."""
+    def parse_decision(self, raw, acct, prices, k):
+        """Returns (new full weight vector or None, stops updates, next_wake_hours, note, problems)."""
         problems = []
-        d = {"target_exposure": None, "stop_loss": None, "take_profit": None, "next_wake_hours": 24, "note": ""}
         if raw is None:
-            return d, ["没有找到 /out/decision.json，本次未交易，24 小时后再唤醒"]
+            return None, {}, 24, "", ["没有找到 /out/decision.json，本次未交易，24 小时后再唤醒"]
         if not isinstance(raw, dict):
-            return d, ["decision.json 不是 JSON 对象，本次未交易"]
-        te = raw.get("target_exposure")
-        if te is not None:
-            try:
-                te = float(te)
-                if not math.isfinite(te):
-                    raise ValueError
-                if abs(te) > 1:
-                    problems.append(f"target_exposure={te} 超出 [-1,1]，已截断")
-                    te = max(-1.0, min(1.0, te))
-                d["target_exposure"] = te
-            except (TypeError, ValueError):
-                problems.append(f"target_exposure 无效（{raw.get('target_exposure')!r}），未交易")
+            return None, {}, 24, "", ["decision.json 不是合法的 JSON 对象，本次未交易，24 小时后再唤醒"]
+        listed = {c["symbol"] for c in self.coins if c["listing_minute"] < k}
+        weights = None
+        tg = raw.get("targets")
+        if tg is not None:
+            if not isinstance(tg, dict):
+                problems.append("targets 必须是 {代码: 权重} 对象，本次未交易")
+            else:
+                weights = dict(acct.weights(prices))
+                for s, w in tg.items():
+                    if s not in listed:
+                        problems.append(f"{s} 不在可交易范围内，已忽略")
+                        continue
+                    try:
+                        w = float(w)
+                        if not math.isfinite(w):
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        problems.append(f"{s} 的权重 {w!r} 无效，已忽略")
+                        continue
+                    weights[s] = w
+                gross = sum(abs(w) for w in weights.values())
+                if gross > 1 + 1e-9:
+                    problems.append(f"权重绝对值之和为 {gross:.3f}，超过 1，已按比例缩放到 1")
+                    weights = {s: w / gross for s, w in weights.items()}
+        stops = raw.get("stops") or {}
+        if not isinstance(stops, dict):
+            problems.append("stops 必须是 {代码: {stop_loss, take_profit}} 对象，已忽略")
+            stops = {}
         nw = raw.get("next_wake_hours", 24)
         try:
             nw = int(nw)
             if not 1 <= nw <= 336:
                 problems.append(f"next_wake_hours={nw} 超出 [1,336]，已截断")
                 nw = max(1, min(336, nw))
-            d["next_wake_hours"] = nw
         except (TypeError, ValueError):
             problems.append(f"next_wake_hours 无效（{raw.get('next_wake_hours')!r}），按 24 处理")
-        for key in ("stop_loss", "take_profit"):
-            v = raw.get(key)
-            if v is None:
-                continue
-            try:
-                d[key] = float(v)
-            except (TypeError, ValueError):
-                problems.append(f"{key} 无效（{v!r}），已忽略")
-        d["note"] = str(raw.get("note", ""))[:2000]
-        return d, problems
+            nw = 24
+        return weights, stops, nw, str(raw.get("note", ""))[:3000], problems
 
     @staticmethod
-    def check_stops(d, price, units):
+    def apply_stops(acct, stops, prices):
         problems = []
-        if units == 0:
-            if d["stop_loss"] is not None or d["take_profit"] is not None:
-                problems.append("当前空仓，止损/止盈已忽略")
-            return None, None, problems
-        long = units > 0
-        sl, tp = d["stop_loss"], d["take_profit"]
-        if sl is not None and ((long and sl >= price) or (not long and sl <= price)):
-            problems.append(f"止损价 {sl} 与持仓方向不符（现价 {price:.6g}），已忽略")
-            sl = None
-        if tp is not None and ((long and tp <= price) or (not long and tp >= price)):
-            problems.append(f"止盈价 {tp} 与持仓方向不符（现价 {price:.6g}），已忽略")
-            tp = None
-        return sl, tp, problems
+        for s, spec in stops.items():
+            if s not in acct.pos:
+                problems.append(f"{s} 没有持仓，止损/止盈已忽略")
+                continue
+            if not isinstance(spec, dict):
+                problems.append(f"{s} 的止损设置格式无效，已忽略")
+                continue
+            for key in ("stop_loss", "take_profit"):
+                if key not in spec:
+                    continue
+                v = spec[key]
+                if v is None:
+                    acct.pos[s][key] = None
+                    continue
+                try:
+                    acct.pos[s][key] = float(v)
+                except (TypeError, ValueError):
+                    problems.append(f"{s} 的 {key}={v!r} 无效，已忽略")
+        for s, p in acct.pos.items():
+            long, px = p["units"] > 0, prices[s]
+            if p["stop_loss"] is not None and (p["stop_loss"] >= px if long else p["stop_loss"] <= px):
+                problems.append(f"{s} 止损价 {p['stop_loss']:.6g} 与持仓方向不符（现价 {px:.6g}），已取消")
+                p["stop_loss"] = None
+            if p["take_profit"] is not None and (p["take_profit"] <= px if long else p["take_profit"] >= px):
+                problems.append(f"{s} 止盈价 {p['take_profit']:.6g} 与持仓方向不符（现价 {px:.6g}），已取消")
+                p["take_profit"] = None
+        return problems
+
+    def first_triggers(self, acct, k, k_next):
+        """Per coin, the first minute in [k, k_next) whose close crosses its stop or take-profit."""
+        hits = []
+        for s, p in acct.pos.items():
+            if p["stop_loss"] is None and p["take_profit"] is None:
+                continue
+            row = np.asarray(self.closes[self.sym_idx[s], k:k_next], dtype=float)
+            long = p["units"] > 0
+            for kind, lvl in (("stop_loss", p["stop_loss"]), ("take_profit", p["take_profit"])):
+                if lvl is None:
+                    continue
+                cross = (row <= lvl) if (long == (kind == "stop_loss")) else (row >= lvl)
+                if cross.any():
+                    j = int(np.argmax(cross))
+                    hits.append((k + j, s, kind, float(row[j])))
+        best = {}
+        for h in sorted(hits):
+            best.setdefault(h[1], h)
+        return sorted(best.values())
+
+    def snapshot(self, wake_no, phase, acct, prices):
+        eq = acct.equity(prices)
+        self.append_csv("positions.csv", [
+            {"wake_no": wake_no, "phase": phase, "symbol": s, "units": p["units"], "avg_entry": p["avg_entry"],
+             "price": prices[s], "weight": p["units"] * prices[s] / eq if eq > 0 else 0} for s, p in acct.pos.items()])
 
     # ---------- one wake ----------
     def step(self, timeout_s):
-        st = self.state
-        cfg = st["cfg"]
+        st, cfg = self.state, self.state["cfg"]
         t = pd.Timestamp(st["t"])
         k = self.k_of(t)
-        price = float(self.path["close"][k - 1])
+        prices = self.prices(k)
         self.write_view(k)
         dec_file = self.out / "decision.json"
-        if dec_file.exists():
-            dec_file.unlink()
-        prompt = ((ROOT / "prompts" / "wake.md").read_text()
+        dec_file.unlink(missing_ok=True)
+        prompt = ((ROOT / "prompts" / "wake.md").read_text().replace("{cash0}", f"{cfg['cash']:.2f}")
+                  .replace("{n_coins}", str(cfg["n_coins"])).replace("{t0}", ts(cfg["t0"]))
                   .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
         wake_no = st["wake_no"] + 1
         t_start = time.time()
@@ -236,75 +324,80 @@ class Run:
             raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
         except json.JSONDecodeError:
             raw = "invalid"
-        acct = Account.from_dict(st["account"])
-        d, problems = self.parse_decision(raw, price, acct.units)
         try:
             meta = json.loads(stdout)
         except (json.JSONDecodeError, TypeError):
             meta = {}
+
+        acct = Portfolio.from_dict(st["account"])
+        eq_before = acct.equity(prices)
+        self.snapshot(wake_no, "before", acct, prices)
+        weights, stops, nw, note, problems = self.parse_decision(raw, acct, prices, k)
         if rc != 0 or meta.get("is_error"):
             problems.append(f"本次会话异常结束（rc={rc}）")
-
-        fill = acct.rebalance(d["target_exposure"], price) if d["target_exposure"] is not None else None
-        if fill:
-            self.append_csv("trades.csv", {"time": ts(t), "reason": "decision", **fill})
-        sl, tp, p2 = self.check_stops(d, price, acct.units)
-        problems += p2
-        acct.stop_loss, acct.take_profit = sl, tp
-        eq = acct.equity(price)
-        self.append_csv("decisions.csv", {
-            "time": ts(t), "wake_no": wake_no, "price": price, "equity_before": st["account"]["cash"]
-            + st["account"]["units"] * price, "target_exposure": d["target_exposure"],
-            "exposure_after": acct.units * price / eq if eq > 0 else 0, "stop_loss": sl, "take_profit": tp,
-            "next_wake_hours": d["next_wake_hours"], "note": d["note"], "problems": "；".join(problems)})
-        self.append_csv("wake_meta.csv", {
+        fills = acct.rebalance(weights, prices) if weights is not None else []
+        self.append_csv("trades.csv", [{"time": ts(t), "reason": "decision", **f} for f in fills])
+        problems += self.apply_stops(acct, stops, prices)
+        self.snapshot(wake_no, "after", acct, prices)
+        w_after = acct.weights(prices)
+        self.append_csv("decisions.csv", [{
+            "time": ts(t), "wake_no": wake_no, "equity": eq_before,
+            "gross_after": sum(abs(w) for w in w_after.values()), "net_after": sum(w_after.values()),
+            "n_positions": len(w_after), "n_trades": len(fills),
+            "targets": json.dumps(raw.get("targets") if isinstance(raw, dict) else None, ensure_ascii=False),
+            "stops": json.dumps(stops, ensure_ascii=False), "next_wake_hours": nw, "note": note,
+            "problems": "；".join(problems)}])
+        self.append_csv("wake_meta.csv", [{
             "wake_no": wake_no, "sim_time": ts(t), "rc": rc, "elapsed_s": round(elapsed, 1),
             "num_turns": meta.get("num_turns"), "cost_usd_est": meta.get("total_cost_usd"),
-            "decision_found": raw is not None and raw != "invalid"})
+            "decision_found": isinstance(raw, dict)}])
 
-        # advance the world until the next wake (or an earlier stop / liquidation)
-        pre_cash, pre_units = acct.cash, acct.units
+        # advance the world to the next wake, or to the hour after the first stop/take-profit
         end = pd.Timestamp(cfg["end"])
-        t_next = min(t + pd.Timedelta(hours=d["next_wake_hours"]), end)
+        t_next = min(t + pd.Timedelta(hours=nw), end)
         k_next = self.k_of(t_next)
-        sl_ = slice(k, k_next)
-        trig = acct.first_trigger(self.path["close"][sl_], self.path["low"][sl_], self.path["high"][sl_])
-        reason, notice = "定时唤醒", ""
-        if trig:
-            j = k + trig[0]
-            kind = trig[1]
-            px = acct.trigger_price(kind, float(self.path["open"][j]))
-            f2 = acct.trade_to(0.0, px)
-            acct.stop_loss = acct.take_profit = None
-            label = {"stop_loss": "止损", "take_profit": "止盈", "liquidation": "爆仓强平"}[kind]
-            self.append_csv("trades.csv", {"time": ts(self.times[j]), "reason": kind, **f2})
-            if kind == "liquidation":
+        state0 = (acct.cash, {s: p["units"] for s, p in acct.pos.items()})
+        hits = self.first_triggers(acct, k, k_next)
+        events, reason = [], "定时唤醒"
+        if hits:
+            k_wake = min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
+            labels = {"stop_loss": "止损", "take_profit": "止盈"}
+            done_ = []
+            for j, s, kind, px in hits:
+                if j >= k_wake:
+                    continue
+                f = acct.trade_to(s, 0.0, px)
+                self.append_csv("trades.csv", [{"time": ts(self.time_of(j + 1)), "reason": kind, **f}])
+                events.append((j, acct.cash, {s2: p["units"] for s2, p in acct.pos.items()}))
+                done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
+            k_next, t_next = k_wake, self.time_of(k_wake)
+            reason = "；".join(done_) + "，相应持仓已平仓，提前唤醒你"
+        # hourly mark-to-market until the next wake
+        h0, h1 = k // 60, k_next // 60
+        rows = []
+        for hh in range(h0, h1):
+            end_min = (hh + 1) * 60
+            c_now, u_now = state0
+            for j, c_ev, u_ev in events:
+                if j < end_min:
+                    c_now, u_now = c_ev, u_ev
+            px = self.hourly["close"][:, hh]
+            eq = c_now + sum(u * px[self.sym_idx[s]] for s, u in u_now.items())
+            gross = sum(abs(u * px[self.sym_idx[s]]) for s, u in u_now.items())
+            rows.append({"time": self.time_of(hh * 60).strftime("%Y-%m-%d %H:%M"), "equity": round(eq, 4),
+                         "gross_exposure": round(gross / eq, 4) if eq > 0 else 0})
+            if eq <= 0:
+                for s in list(acct.pos):
+                    acct.trade_to(s, 0.0, float(px[self.sym_idx[s]]))
                 acct.liquidated = True
-            t_next = min(self.times[j].ceil("1h"), end)
-            if t_next == self.times[j]:
-                t_next += pd.Timedelta(hours=1)
-            k_next = self.k_of(t_next)
-            reason = f"{label}在 {ts(self.times[j])} 触发，成交价约 {px:.6g}，已全部平仓，提前唤醒"
-        if problems:
-            notice = "- 上次决策的问题：" + "；".join(problems)
-        j_trig = k + trig[0] if trig else None
-        f = self.host / "equity_1h.csv"
-        new = not f.exists()
-        with open(f, "a") as fh:
-            if new:
-                fh.write("time,price,equity,exposure\n")
-            for kk in range(k + 59, k_next, 60):  # close of each hour bar
-                p = float(self.path["close"][kk])
-                if j_trig is not None and kk >= j_trig:
-                    eq, units = acct.cash, 0.0
-                else:
-                    eq, units = pre_cash + pre_units * p, pre_units
-                hour = (self.times[kk] - pd.Timedelta(minutes=59)).strftime("%Y-%m-%d %H:%M")
-                fh.write(f"{hour},{p:.6g},{eq:.2f},{units * p / eq if eq > 0 else 0:.4f}\n")
-        st.update(t=str(t_next), reason=reason, notice=notice, wake_no=wake_no, account=acct.to_dict(),
-                  done=bool(acct.liquidated or t_next >= end))
+                reason = "账户净值归零，强制平仓"
+                t_next = self.time_of(end_min)
+                break
+        self.append_csv("equity_1h.csv", rows)
+        st.update(t=str(t_next), reason=reason, notice="- 上次决策的问题：" + "；".join(problems) if problems else "",
+                  wake_no=wake_no, account=acct.to_dict(), done=bool(acct.liquidated or t_next >= end))
         self.save(st)
-        return wake_no, t, d, fill, trig, problems, elapsed, meta
+        return wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta
 
 
 def main():
@@ -312,34 +405,32 @@ def main():
     ap.add_argument("run")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
     ap.add_argument("--end", default="2027-03-09 00:00")
-    ap.add_argument("--sigma", type=float, default=0.6)
-    ap.add_argument("--cash", type=float, default=10000.0)
+    ap.add_argument("--cash", type=float, default=2279.77)
     ap.add_argument("--model", default="claude-opus-5-5")
     ap.add_argument("--effort", default="medium")
-    ap.add_argument("--max-leverage", type=float, default=1.0)
     ap.add_argument("--max-wakes", type=int, default=10**9)
-    ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--keep-infra", action="store_true")
     a = ap.parse_args()
     r = Run(a.run)
     if a.init:
-        r.init(a.seed, a.start + "+00:00", a.t0 + "+00:00", a.end + "+00:00", a.sigma, a.cash,
-               a.model, a.effort, a.max_leverage)
+        r.init(a.seed, a.coins, a.start + "+00:00", a.t0 + "+00:00", a.end + "+00:00", a.cash, a.model, a.effort)
     r.load()
     r.up()
     try:
         n = 0
         while not r.state["done"] and n < a.max_wakes:
-            wake_no, t, d, fill, trig, problems, elapsed, meta = r.step(a.timeout)
-            acct = Account.from_dict(r.state["account"])
-            px = float(r.path["close"][r.k_of(r.state["t"]) - 1])
-            print(f"[{time.strftime('%H:%M:%S')}] wake {wake_no} @ {ts(t)} exp={d['target_exposure']} "
-                  f"sl={acct.stop_loss} tp={acct.take_profit} next={d['next_wake_hours']}h "
-                  f"trig={trig[1] if trig else '-'} equity@next={acct.equity(px):.2f} "
-                  f"turns={meta.get('num_turns')} {elapsed:.0f}s problems={problems}", flush=True)
+            wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta = r.step(a.timeout)
+            acct = Portfolio.from_dict(r.state["account"])
+            eq = acct.equity(r.prices(r.k_of(r.state["t"])))
+            top = ", ".join(f"{s}:{w:+.2f}" for s, w in sorted(w_after.items(), key=lambda x: -abs(x[1]))[:6])
+            print(f"[{time.strftime('%H:%M:%S')}] wake {wake_no} @ {ts(t)} pos=[{top}] trades={len(fills)} "
+                  f"next={nw}h triggers={len(hits)} equity@next={eq:.2f} turns={meta.get('num_turns')} "
+                  f"{elapsed:.0f}s problems={problems}", flush=True)
             n += 1
     finally:
         if not a.keep_infra:
@@ -348,4 +439,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
