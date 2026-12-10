@@ -48,6 +48,19 @@ SCHEDULE = {
 }
 
 
+NO_LEVERAGE_RULE = "所有币的权重绝对值加起来不能超过 1，也就是不能加杠杆。"
+LEVERAGE_DEFAULT = {"mmr": 0.005, "liq_fee": 0.01}
+
+
+def leverage_rule(lev):
+    if not lev:
+        return NO_LEVERAGE_RULE
+    return (f"所有币的权重绝对值加起来就是杠杆倍数，不设上限；借入资金不收利息。账户是全仓保证金："
+            f"维持保证金 = 所有持仓市值之和 × {lev['mmr'] * 100:g}%。任何时候只要账户净值低于维持保证金，"
+            f"就会按当时价格强制平掉全部持仓，并另收被平持仓市值 {lev['liq_fee'] * 100:g}% 的强平费；"
+            f"净值不会低于 0，净值归零则账户结束。")
+
+
 class StopRun(Exception):
     pass
 
@@ -75,7 +88,7 @@ class Run:
 
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
-             sigma_fixed=None, drift_sd=0.0, collatz=None):
+             sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -94,7 +107,7 @@ class Run:
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
                    model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed,
-                   drift_sd=drift_sd, collatz=collatz)
+                   drift_sd=drift_sd, collatz=collatz, leverage=leverage)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -279,7 +292,7 @@ class Run:
                         continue
                     weights[s] = w
                 gross = sum(abs(w) for w in weights.values())
-                if gross > 1 + 1e-9:
+                if gross > 1 + 1e-9 and not self.state["cfg"].get("leverage"):
                     problems.append(f"权重绝对值之和为 {gross:.3f}，超过 1，已按比例缩放到 1")
                     weights = {s: w / gross for s, w in weights.items()}
         stops = raw.get("stops") or {}
@@ -355,6 +368,19 @@ class Run:
             best.setdefault(h[1], h)
         return sorted(best.values())
 
+    def margin_call(self, acct, k_a, k_b, lev):
+        """First minute j in [k_a, k_b) whose close leaves equity below the maintenance margin; (j, prices) or None."""
+        if not acct.pos or k_b <= k_a:
+            return None
+        syms = list(acct.pos)
+        px = np.vstack([self.mkt.minutes(self.sym_idx[s], k_a, k_b) for s in syms])
+        val = np.array([acct.pos[s]["units"] for s in syms])[:, None] * px
+        bad = acct.cash + val.sum(0) < lev["mmr"] * np.abs(val).sum(0)
+        if not bad.any():
+            return None
+        j = int(np.argmax(bad))
+        return k_a + j, {s: float(px[n, j]) for n, s in enumerate(syms)}
+
     def snapshot(self, wake_no, phase, acct, prices):
         eq = acct.equity(prices)
         self.append_csv("positions.csv", [
@@ -380,6 +406,7 @@ class Run:
         dec_file = self.out / "decision.json"
         dec_file.unlink(missing_ok=True)
         prompt = ((ROOT / "prompts" / "wake.md").read_text()
+                  .replace("{leverage_rule}", leverage_rule(cfg.get("leverage")))
                   .replace("{schedule_rules}", SCHEDULE[cfg.get("wake_mode", "self")]["rules"])
                   .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
                   .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
@@ -442,21 +469,46 @@ class Run:
         hits = self.first_triggers(acct, k, k_next)
         events, reason = [], "定时唤醒"
         daily = cfg.get("wake_mode") == "daily"
-        if hits:
+        lev = cfg.get("leverage")
+        if hits or lev:
             # self-paced: wake at the hour after the first trigger; daily: keep the fixed schedule
-            k_wake = k_next if daily else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
+            k_wake = k_next if daily or not hits else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
             labels = {"stop_loss": "止损", "take_profit": "止盈", "delist": "下架"}
-            done_ = []
+            done_, cur, liq = [], k, None
             for j, s, kind, px in hits:
                 if j >= k_wake:
                     continue
+                if lev and (liq := self.margin_call(acct, cur, j + 1, lev)):
+                    break
                 f = acct.trade_to(s, 0.0, px)
                 self.append_csv("trades.csv", [{"time": ts(self.time_of(j + 1)), "reason": kind, **f}])
                 events.append((j, acct.cash, {s2: p["units"] for s2, p in acct.pos.items()}))
                 done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
-            k_next, t_next = k_wake, self.time_of(k_wake)
-            reason = ("定时唤醒。上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓" if daily
-                      else "；".join(done_) + "，相应持仓已平仓，提前唤醒你")
+                cur = j + 1
+            if lev and liq is None:
+                liq = self.margin_call(acct, cur, k_wake, lev)
+            if liq:
+                j, pxs = liq
+                rows_ = []
+                for s in list(acct.pos):
+                    f = acct.trade_to(s, 0.0, pxs[s])
+                    if f:
+                        extra = lev["liq_fee"] * f["notional"]
+                        acct.cash -= extra
+                        acct.fees_paid += extra
+                        f["fee"] += extra
+                        rows_.append({"time": ts(self.time_of(j + 1)), "reason": "liquidation", **f})
+                self.append_csv("trades.csv", rows_)
+                if acct.cash <= 0:
+                    acct.cash, acct.liquidated = 0.0, True
+                events.append((j, acct.cash, {}))
+                done_.append(f"账户净值于 {ts(self.time_of(j + 1))} 低于维持保证金，全部持仓被强制平仓"
+                             f"（另收 {lev['liq_fee'] * 100:g}% 强平费），平仓后净值 {acct.cash:.2f} USDT")
+                k_wake = k_next if daily else min(((j + 1 + 59) // 60) * 60, k_next)
+            if done_:
+                k_next, t_next = k_wake, self.time_of(k_wake)
+                reason = ("定时唤醒。上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓" if daily
+                          else "；".join(done_) + "，相应持仓已平仓，提前唤醒你")
         h0, h1 = k // 60, k_next // 60
         hourly = self.mkt.hourly(h1)
         rows = []
@@ -508,6 +560,8 @@ def main():
     ap.add_argument("--collatz", choices=["chain", "terminal"], default=None,
                     help="chain: detrended 3n+1 cycles chained forever; terminal: one 3n+1 trajectory per coin, "
                          "delisted when it reaches 1, run ends when every coin is delisted")
+    ap.add_argument("--leverage", action="store_true",
+                    help="allow any leverage; cross margin, maintenance 0.5% of gross notional, liquidation fee 1%")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -525,7 +579,8 @@ def main():
         r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
                a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale,
                a.sigma_fixed, a.drift_sd,
-               {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz))
+               {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
+               LEVERAGE_DEFAULT if a.leverage else None)
     r.load()
     r.up()
     try:
