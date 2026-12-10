@@ -55,23 +55,42 @@ def summarise(name):
     curve = eq["equity"].to_numpy()
     final_eq = float(curve[-1]) if len(curve) else cfg["cash"]
 
-    # per (wake, coin) weight changes vs the coin's own past returns and its cross-sectional rank
-    rows = []
+    # Two weight-change measures per (wake, coin):
+    #  dw  = after - before: trades executed, which includes mechanically re-balancing drifted weights to target
+    #  dtw = change of the target the agent itself wrote in decision.json (last stated target, 0 after a stop exit)
+    exits = trades[trades["reason"].isin(["stop_loss", "take_profit"])] if len(trades) else trades
+    exit_k = [(k_of(t), s) for t, s in zip(exits.get("time", []), exits.get("symbol", []))]
+    rows, trows, last_target = [], [], {}
     for _, d in dec.iterrows():
-        w = int(d["wake_no"])
+        w, k = int(d["wake_no"]), int(d["k"])
+        for ke, s in exit_k:
+            if ke <= k and last_target.get(s):
+                last_target[s] = 0.0
+        exit_k = [(ke, s) for ke, s in exit_k if ke > k]
         before = pos[(pos.wake_no == w) & (pos.phase == "before")].set_index("symbol")["weight"]
         after = pos[(pos.wake_no == w) & (pos.phase == "after")].set_index("symbol")["weight"]
-        k = int(d["k"])
         r7 = {i: past_ret(i, k, 7 * 1440) for i in listed}
         ranked = pd.Series(r7).rank(pct=True)
         for s in set(before.index) | set(after.index):
-            dw = after.get(s, 0.0) - before.get(s, 0.0)
-            if abs(dw) < 0.005:
+            i = idx[s]
+            rows.append({"symbol": s, "dw": after.get(s, 0.0) - before.get(s, 0.0), "ret24h": past_ret(i, k, 1440),
+                         "ret7d": r7.get(i, np.nan), "rank7d": ranked.get(i, np.nan)})
+        targets = json.loads(d["targets"]) if isinstance(d["targets"], str) else None
+        for s, tw in (targets or {}).items():
+            if s not in idx:
+                continue
+            try:
+                tw = float(tw)
+            except (TypeError, ValueError):
                 continue
             i = idx[s]
-            rows.append({"wake": w, "symbol": s, "dw": dw, "ret24h": past_ret(i, k, 1440),
-                         "ret7d": r7.get(i, np.nan), "rank7d": ranked.get(i, np.nan)})
-    ch = pd.DataFrame(rows, columns=["wake", "symbol", "dw", "ret24h", "ret7d", "rank7d"])
+            trows.append({"symbol": s, "dtw": tw - last_target.get(s, 0.0), "ret24h": past_ret(i, k, 1440),
+                          "ret7d": r7.get(i, np.nan), "rank7d": ranked.get(i, np.nan)})
+            last_target[s] = tw
+    ch = pd.DataFrame(rows, columns=["symbol", "dw", "ret24h", "ret7d", "rank7d"])
+    ch = ch[ch["dw"].abs() >= 0.005]
+    tch = pd.DataFrame(trows, columns=["symbol", "dtw", "ret24h", "ret7d", "rank7d"])
+    tch = tch[tch["dtw"].abs() >= 0.005]
 
     # Odean disposition effect: at each wake, every held position is a paper/realised gain or loss
     rg = pg = rl = pl = 0
@@ -89,7 +108,13 @@ def summarise(name):
     pgr = rg / (rg + pg) if rg + pg else float("nan")
     plr = rl / (rl + pl) if rl + pl else float("nan")
 
-    dec["ew_ret24h"] = [np.nanmean([past_ret(i, k, 1440) for i in listed]) for k in dec["k"]]
+    # timing-only replica: the agent's own net exposure, spread equally over all coins, rebalanced at its wakes
+    hs = list(dec["k"] // 60) + [k_end // 60]
+    rep = cfg["cash"]
+    for a_, b_, net in zip(hs[:-1], hs[1:], dec["net_after"]):
+        rep *= 1 + net * float(np.mean([hc[i, b_ - 1] / hc[i, a_ - 1] - 1 for i in listed]))
+
+    dec["ew_ret24h"] =[np.nanmean([past_ret(i, k, 1440) for i in listed]) for k in dec["k"]]
     dec["ew_ret7d"] = [np.nanmean([past_ret(i, k, 7 * 1440) for i in listed]) for k in dec["k"]]
     dec["d_net"] = dec["net_after"].diff()
     dec["d_gross"] = dec["gross_after"].diff()
@@ -100,6 +125,7 @@ def summarise(name):
         "run": name, "wakes": len(dec), "period": f"{cfg['t0'][:16]} -> {st['t'][:16]}",
         "final_equity": round(final_eq, 2), "return_pct": round((final_eq / cfg["cash"] - 1) * 100, 2),
         "equal_weight_index_pct": round(ew_index * 100, 2),
+        "timing_replica_pct (own net exposure on EW market)": round((rep / cfg["cash"] - 1) * 100, 2),
         "max_drawdown_pct": round(float(np.max(1 - curve / np.maximum.accumulate(curve))) * 100, 2) if len(curve) else 0,
         "trades": len(trades), "fees_paid": round(float(trades["fee"].sum()), 2) if len(trades) else 0,
         "turnover_x": round(float(trades["notional"].sum() / cfg["cash"]), 2) if len(trades) else 0,
@@ -115,6 +141,11 @@ def summarise(name):
         "corr(dw, coin past 7d ret)": corr(ch["dw"], ch["ret7d"]),
         "mean 7d-return pct-rank of coins bought": round(float(ch.loc[ch.dw > 0, "rank7d"].mean()), 3) if len(ch) else None,
         "mean 7d-return pct-rank of coins sold": round(float(ch.loc[ch.dw < 0, "rank7d"].mean()), 3) if len(ch) else None,
+        "--- target changes only (no drift / re-balancing)": len(tch),
+        "corr(d target, coin past 24h ret)": corr(tch["dtw"], tch["ret24h"]),
+        "corr(d target, coin past 7d ret)": corr(tch["dtw"], tch["ret7d"]),
+        "mean 7d pct-rank where target raised": round(float(tch.loc[tch.dtw > 0, "rank7d"].mean()), 3) if len(tch) else None,
+        "mean 7d pct-rank where target cut": round(float(tch.loc[tch.dtw < 0, "rank7d"].mean()), 3) if len(tch) else None,
         "corr(d net exposure, market past 24h)": corr(dec["d_net"], dec["ew_ret24h"]),
         "corr(d net exposure, market past 7d)": corr(dec["d_net"], dec["ew_ret7d"]),
         "--- risk after gains/losses": "",

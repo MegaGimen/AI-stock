@@ -29,6 +29,25 @@ VIEW_1H_DAYS = 365
 KEEP_MINUTES = 4 * 1440
 
 
+SCHEDULE = {
+    "self": {
+        "rules": "- 你只在被唤醒时才能操作。每次唤醒时，你查看数据、做分析，然后决定仓位，并设定下次唤醒时间。"
+                 "下单按唤醒时刻的最新价立即成交。\n"
+                 "- 两次唤醒之间你无法操作。如果给某个持仓设置了止损价或止盈价，价格触及时会自动把这个币全部平仓，并提前唤醒你。",
+        "json": '\n  "next_wake_hours": 24,',
+        "doc": "- `next_wake_hours`：距离下次唤醒的小时数，取 1 到 336 之间的整数。\n",
+    },
+    "daily": {
+        "rules": "- 你每天 00:00 UTC 会被唤醒一次，只在被唤醒时才能操作。每次唤醒时，你查看数据、做分析，然后决定仓位。"
+                 "下单按唤醒时刻的最新价立即成交。\n"
+                 "- 两次唤醒之间你无法操作。如果给某个持仓设置了止损价或止盈价，价格触及时会自动把这个币全部平仓，"
+                 "下次唤醒时你会看到。",
+        "json": "",
+        "doc": "",
+    },
+}
+
+
 class StopRun(Exception):
     pass
 
@@ -55,21 +74,21 @@ class Run:
         self.net, self.proxy = f"aistock-{name}-net", f"aistock-{name}-proxy"
 
     # ---------- state ----------
-    def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort):
+    def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
                   self.sim / "bars_1h", self.sim / "bars_1d", self.sim / "bars_5m"):
             d.mkdir(parents=True, exist_ok=True)
         k_t0 = int((pd.Timestamp(t0) - pd.Timestamp(start)) / pd.Timedelta(minutes=1))
-        params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440)
+        params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440, vol_scale=vol_scale)
         names = generate_names(n_coins, seed)
         coins = [{"symbol": s, "name": nm, **{k: params[k][i] for k in params}} for i, (s, nm) in enumerate(names)]
         (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
         # Claude Code prunes old transcripts by age; keep every one of them
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
-                   model=model, effort=effort)
+                   model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -246,6 +265,8 @@ class Run:
         if not isinstance(stops, dict):
             problems.append("stops 必须是 {代码: {stop_loss, take_profit}} 对象，已忽略")
             stops = {}
+        if self.state["cfg"].get("wake_mode") == "daily":
+            return weights, stops, 24, str(raw.get("note", ""))[:3000], problems
         nw = raw.get("next_wake_hours", 24)
         try:
             nw = int(nw)
@@ -333,7 +354,11 @@ class Run:
         self.write_view(k)
         dec_file = self.out / "decision.json"
         dec_file.unlink(missing_ok=True)
-        prompt = ((ROOT / "prompts" / "wake.md").read_text().replace("{cash0}", f"{cfg['cash']:.2f}")
+        prompt = ((ROOT / "prompts" / "wake.md").read_text()
+                  .replace("{schedule_rules}", SCHEDULE[cfg.get("wake_mode", "self")]["rules"])
+                  .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
+                  .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
+                  .replace("{cash0}", f"{cfg['cash']:.2f}")
                   .replace("{n_coins}", str(cfg["n_coins"])).replace("{t0}", ts(cfg["t0"]))
                   .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
         wake_no = st["wake_no"] + 1
@@ -391,8 +416,10 @@ class Run:
         state0 = (acct.cash, {s: p["units"] for s, p in acct.pos.items()})
         hits = self.first_triggers(acct, k, k_next)
         events, reason = [], "定时唤醒"
+        daily = cfg.get("wake_mode") == "daily"
         if hits:
-            k_wake = min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
+            # self-paced: wake at the hour after the first trigger; daily: keep the fixed schedule
+            k_wake = k_next if daily else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
             labels = {"stop_loss": "止损", "take_profit": "止盈"}
             done_ = []
             for j, s, kind, px in hits:
@@ -403,7 +430,8 @@ class Run:
                 events.append((j, acct.cash, {s2: p["units"] for s2, p in acct.pos.items()}))
                 done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
             k_next, t_next = k_wake, self.time_of(k_wake)
-            reason = "；".join(done_) + "，相应持仓已平仓，提前唤醒你"
+            reason = ("定时唤醒。上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓" if daily
+                      else "；".join(done_) + "，相应持仓已平仓，提前唤醒你")
         h0, h1 = k // 60, k_next // 60
         hourly = self.mkt.hourly(h1)
         rows = []
@@ -440,6 +468,9 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mirror", action="store_true", help="negate every random shock of this seed")
+    ap.add_argument("--wake-mode", choices=["self", "daily"], default="self",
+                    help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
+    ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -455,7 +486,7 @@ def main():
     r = Run(a.run)
     if a.init:
         r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
-               a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort)
+               a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort, a.wake_mode, a.vol_scale)
     r.load()
     r.up()
     try:
