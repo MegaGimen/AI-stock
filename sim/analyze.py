@@ -22,7 +22,8 @@ def corr(a, b):
     return (round(float(np.corrcoef(a[m], b[m])[0, 1]), 3), int(m.sum()))
 
 
-def summarise(name):
+def summarise(name, until=None):
+    """until: "YYYY-MM-DD[ HH:MM]" UTC; only wakes, trades and equity before it are used (to compare runs over one window)."""
     r = Run(name)
     st = r.load()
     h = r.host
@@ -35,11 +36,17 @@ def summarise(name):
         columns=["wake_no", "phase", "symbol", "units", "avg_entry", "price", "weight"])
     trades = pd.read_csv(h / "trades.csv") if (h / "trades.csv").exists() else pd.DataFrame()
     eq = pd.read_csv(h / "equity_1h.csv")
+    t_end = pd.Timestamp(st["t"])
+    if until:
+        t_end = min(t_end, pd.Timestamp(until, tz="UTC"))
+        cut = lambda df: df[pd.to_datetime(df["time"].str.replace(" UTC", ""), utc=True) < t_end] if len(df) else df
+        dec, trades, eq = cut(dec), cut(trades), cut(eq)
+        pos = pos[pos.wake_no.isin(dec.wake_no)]
 
     def k_of(t):
         return int((pd.Timestamp(t.replace(" UTC", "+00:00")).value - t0_ns) // NS_M)
 
-    k_start, k_end = k_of(cfg["t0"]), k_of(str(pd.Timestamp(st["t"])))
+    k_start, k_end = k_of(cfg["t0"]), k_of(str(t_end))
     hc = r.mkt.hourly(k_end // 60)["close"]
 
     def past_ret(i, k, minutes):
@@ -122,15 +129,17 @@ def summarise(name):
     stop_trades = trades[trades["reason"].isin(["stop_loss", "take_profit"])] if len(trades) else trades
 
     out = {
-        "run": name, "wakes": len(dec), "period": f"{cfg['t0'][:16]} -> {st['t'][:16]}",
+        "run": name, "wakes": len(dec), "period": f"{cfg['t0'][:16]} -> {str(t_end)[:16]}",
         "final_equity": round(final_eq, 2), "return_pct": round((final_eq / cfg["cash"] - 1) * 100, 2),
         "equal_weight_index_pct": round(ew_index * 100, 2),
         "timing_replica_pct (own net exposure on EW market)": round((rep / cfg["cash"] - 1) * 100, 2),
+        "return_without_fees_and_slippage_pct": round((final_eq + (float(trades["fee"].sum() + (trades["notional"] * 0.0002 / 1.0002).sum()) if len(trades) else 0)) / cfg["cash"] * 100 - 100, 2),
         "max_drawdown_pct": round(float(np.max(1 - curve / np.maximum.accumulate(curve))) * 100, 2) if len(curve) else 0,
         "trades": len(trades), "fees_paid": round(float(trades["fee"].sum()), 2) if len(trades) else 0,
         "turnover_x": round(float(trades["notional"].sum() / cfg["cash"]), 2) if len(trades) else 0,
         "mean_gross / mean_net exposure": (round(float(dec["gross_after"].mean()), 3),
                                            round(float(dec["net_after"].mean()), 3)),
+        "wakes_without_trades": int((dec["n_trades"] == 0).sum()),
         "mean_positions": round(float(dec["n_positions"].mean()), 2),
         "distinct_coins_traded": int(trades["symbol"].nunique()) if len(trades) else 0,
         "stop/tp_exits": len(stop_trades),
@@ -158,7 +167,12 @@ def summarise(name):
 
 
 if __name__ == "__main__":
-    for name in sys.argv[1:]:
-        for k, v in summarise(name).items():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("runs", nargs="+")
+    ap.add_argument("--until", help='only use data before this UTC time, e.g. "2027-03-20"')
+    args = ap.parse_args()
+    for name in args.runs:
+        for k, v in summarise(name, args.until).items():
             print(f"{k:45s} {v}")
         print()
