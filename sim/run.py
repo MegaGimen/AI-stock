@@ -1,12 +1,14 @@
-"""Orchestrates one simulated trading episode over a universe of fictional coins.
+"""Orchestrates one open-ended simulated trading episode over a universe of fictional coins.
 The host owns the price paths and the clock; the sandboxed Claude only ever sees data before the wake time,
 and wakes run back to back because the sandbox clock simply jumps to the next wake."""
 import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -15,7 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
-from market import add_indicators, generate_universe, hourly_frame, minute_bars, resample  # noqa: E402
+from market import NS_M, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
 from names import generate as generate_names  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,7 +25,12 @@ CLAUDE_BIN = Path("/root/.local/share/claude/versions/2.1.341")
 ENV_FILE = ROOT / ".env"
 AGENT_UID = 976
 PLACEHOLDER_TOKEN = "sk-ant-oat01-placeholder-not-a-real-token"
-NS_H, NS_M = 3_600_000_000_000, 60_000_000_000
+VIEW_1H_DAYS = 365
+KEEP_MINUTES = 4 * 1440
+
+
+class StopRun(Exception):
+    pass
 
 
 def ts(t):
@@ -32,6 +39,10 @@ def ts(t):
 
 def fnum(x):
     return None if x is None else float(f"{x:.6g}")
+
+
+def dir_bytes(p):
+    return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
 
 
 class Run:
@@ -44,31 +55,34 @@ class Run:
         self.net, self.proxy = f"aistock-{name}-net", f"aistock-{name}-proxy"
 
     # ---------- state ----------
-    def init(self, seed, n_coins, start, t0, end, cash, model, effort):
+    def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
                   self.sim / "bars_1h", self.sim / "bars_1d", self.sim / "bars_5m"):
             d.mkdir(parents=True, exist_ok=True)
         k_t0 = int((pd.Timestamp(t0) - pd.Timestamp(start)) / pd.Timedelta(minutes=1))
-        meta = generate_universe(seed, start, end, n_coins, self.host, latest_listing_minute=k_t0 - 30 * 1440)
+        params = universe_params(seed, n_coins, latest_listing_minute=k_t0 - 30 * 1440)
         names = generate_names(n_coins, seed)
-        coins = [{"symbol": s, "name": nm, **{k: meta[k][i] for k in meta}} for i, (s, nm) in enumerate(names)]
+        coins = [{"symbol": s, "name": nm, **{k: params[k][i] for k in params}} for i, (s, nm) in enumerate(names)]
         (self.host / "universe.json").write_text(json.dumps(coins, indent=1, ensure_ascii=False))
-        cfg = dict(seed=seed, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash, model=model, effort=effort)
+        # Claude Code prunes old transcripts by age; keep every one of them
+        (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
+        cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
+                   model=model, effort=effort)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
-                   "account": Portfolio(cash).to_dict(), "h_written": [0] * n_coins, "done": False})
-        for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir()):
+                   "account": Portfolio(cash).to_dict(), "done": False})
+        for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
             os.chown(d, AGENT_UID, AGENT_UID)
 
     def load(self):
         self.state = json.loads((self.host / "state.json").read_text())
+        cfg = self.state["cfg"]
         self.coins = json.loads((self.host / "universe.json").read_text())
         self.sym_idx = {c["symbol"]: i for i, c in enumerate(self.coins)}
-        self.closes = np.load(self.host / "closes_1m.npy", mmap_mode="r")
-        hz = np.load(self.host / "hourly.npz")
-        self.t0_ns = int(hz["t0"])
-        self.hourly = {k: hz[k] for k in ("open", "high", "low", "close", "volume")}
+        params = {k: [c[k] for c in self.coins] for k in ("sigma", "rho", "s0", "turnover", "listing_minute")}
+        self.t0_ns = pd.Timestamp(cfg["start"]).value
+        self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"])
         return self.state
 
     def save(self, state):
@@ -84,7 +98,8 @@ class Run:
         return pd.Timestamp(self.t0_ns + k * NS_M, tz="UTC")
 
     def prices(self, k):
-        return {c["symbol"]: float(self.closes[i, k - 1]) for i, c in enumerate(self.coins)}
+        px = self.mkt.price_at(k)
+        return {c["symbol"]: float(px[i]) for i, c in enumerate(self.coins)}
 
     def append_csv(self, name, rows):
         if not rows:
@@ -96,37 +111,36 @@ class Run:
     def write_view(self, k):
         h = k // 60
         fmt = "%.6g"
-        hw = self.state["h_written"]
+        hourly = self.mkt.hourly(h)
         rows = []
         for i, c in enumerate(self.coins):
             s, hl = c["symbol"], c["listing_minute"] // 60
-            hf = hourly_frame(self.hourly, i, hl, h, self.t0_ns)
-            ind = add_indicators(hf)
-            f1h = self.sim / "bars_1h" / f"{s}.csv"
-            new = ind.iloc[max(hw[i] - hl, 0):]
-            new.to_csv(f1h, mode="a" if hw[i] else "w", header=not hw[i], float_format=fmt, index_label="time")
-            hw[i] = h
+            hf = frame(hourly, i, hl, h, self.t0_ns)
             add_indicators(resample(hf, "1D")).to_csv(self.sim / "bars_1d" / f"{s}.csv", float_format=fmt,
                                                       index_label="time")
+            h_view = max(hl, h - VIEW_1H_DAYS * 24)
+            warm = hf.iloc[max(h_view - hl - 200, 0):]
+            add_indicators(warm).loc[self.time_of(h_view * 60):].to_csv(
+                self.sim / "bars_1h" / f"{s}.csv", float_format=fmt, index_label="time")
             k5 = max(k - 3 * 1440 - 99 * 5, c["listing_minute"])
-            b5 = minute_bars(self.closes[i], k5, k, self.t0_ns, "5min")
+            b5 = minute_bars(self.mkt.minutes(i, k5, k), k5, self.t0_ns, "5min")
             r5 = np.abs(np.log(b5["close"] / b5["open"])).to_numpy() + 1e-9
             hour = b5.index.floor("1h")
             share = pd.Series(r5 + r5.mean() * 0.5, index=b5.index).groupby(hour).transform(lambda x: x / x.sum())
-            hv = pd.Series(self.hourly["volume"][i, (hour.asi8 - self.t0_ns) // NS_H], index=b5.index)
+            hv = pd.Series(hourly["volume"][i, (hour.asi8 - self.t0_ns) // 3_600_000_000_000], index=b5.index)
             b5["volume"] = hv * share
             add_indicators(b5).iloc[-3 * 288:].to_csv(self.sim / "bars_5m" / f"{s}.csv", float_format=fmt,
                                                       index_label="time")
-            cl = self.closes[i]
+            cl = hourly["close"][i]
 
-            def chg(minutes):
-                j = k - 1 - minutes
-                return (cl[k - 1] / cl[j] - 1) * 100 if j >= c["listing_minute"] else None
+            def chg(hours):
+                j = h - 1 - hours
+                return (cl[h - 1] / cl[j] - 1) * 100 if j * 60 >= c["listing_minute"] else None
             rows.append({"symbol": s, "name": c["name"], "listed_since": ts(self.time_of(c["listing_minute"]))[:10],
-                         "last_price": fnum(float(cl[k - 1])), "chg_1h_pct": fnum(chg(60)),
-                         "chg_24h_pct": fnum(chg(1440)), "chg_7d_pct": fnum(chg(7 * 1440)),
-                         "volume_24h_usdt": round(float((self.hourly["volume"][i, h - 24:h]
-                                                        * self.hourly["close"][i, h - 24:h]).sum()))})
+                         "last_price": fnum(float(cl[h - 1])), "chg_1h_pct": fnum(chg(1)),
+                         "chg_24h_pct": fnum(chg(24)), "chg_7d_pct": fnum(chg(168)),
+                         "volume_24h_usdt": round(float((hourly["volume"][i, h - 24:h]
+                                                        * hourly["close"][i, h - 24:h]).sum()))})
         pd.DataFrame(rows).to_csv(self.sim / "market.csv", index=False)
         prices = self.prices(k)
         a = Portfolio.from_dict(self.state["account"])
@@ -274,13 +288,14 @@ class Run:
                 p["take_profit"] = None
         return problems
 
+
     def first_triggers(self, acct, k, k_next):
         """Per coin, the first minute in [k, k_next) whose close crosses its stop or take-profit."""
         hits = []
         for s, p in acct.pos.items():
             if p["stop_loss"] is None and p["take_profit"] is None:
                 continue
-            row = np.asarray(self.closes[self.sym_idx[s], k:k_next], dtype=float)
+            row = self.mkt.minutes(self.sym_idx[s], k, k_next)
             long = p["units"] > 0
             for kind, lvl in (("stop_loss", p["stop_loss"]), ("take_profit", p["take_profit"])):
                 if lvl is None:
@@ -300,6 +315,15 @@ class Run:
             {"wake_no": wake_no, "phase": phase, "symbol": s, "units": p["units"], "avg_entry": p["avg_entry"],
              "price": prices[s], "weight": p["units"] * prices[s] / eq if eq > 0 else 0} for s, p in acct.pos.items()])
 
+    def keep_trajectory(self, wake_no, since):
+        """Copy the Claude Code transcript(s) of this wake and a snapshot of /work next to the wake record."""
+        sessions = [p for p in (self.home / "projects").rglob("*.jsonl") if p.stat().st_mtime >= since - 1]
+        for n, p in enumerate(sorted(sessions, key=lambda p: p.stat().st_mtime)):
+            suffix = "" if n == 0 else f".{n}"
+            shutil.copy2(p, self.wakes / f"{wake_no:04d}.session{suffix}.jsonl")
+        with tarfile.open(self.wakes / f"{wake_no:04d}.work.tar.gz", "w:gz") as tf:
+            tf.add(self.work, arcname="work")
+
     # ---------- one wake ----------
     def step(self, timeout_s):
         st, cfg = self.state, self.state["cfg"]
@@ -316,25 +340,31 @@ class Run:
         t_start = time.time()
         rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s)
         elapsed = time.time() - t_start
-        (self.wakes / f"{wake_no:04d}.json").write_text(stdout or "")
-        (self.wakes / f"{wake_no:04d}.prompt.md").write_text(prompt)
-        if stderr:
-            (self.wakes / f"{wake_no:04d}.stderr").write_text(stderr)
-        try:
-            raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
-        except json.JSONDecodeError:
-            raw = "invalid"
         try:
             meta = json.loads(stdout)
         except (json.JSONDecodeError, TypeError):
             meta = {}
+        if rc != 0 or not meta or meta.get("is_error"):
+            # API/session failure (e.g. usage limit): record it, do not advance the world
+            fail = f"{wake_no:04d}.failed-{int(time.time())}"
+            (self.wakes / f"{fail}.json").write_text(stdout or "")
+            (self.wakes / f"{fail}.stderr").write_text(stderr or "")
+            raise StopRun(f"wake {wake_no} 会话失败 rc={rc} is_error={meta.get('is_error')} "
+                          f"result={str(meta.get('result'))[:300]!r} stderr={stderr[-300:]!r}")
+        (self.wakes / f"{wake_no:04d}.json").write_text(stdout)
+        (self.wakes / f"{wake_no:04d}.prompt.md").write_text(prompt)
+        if stderr:
+            (self.wakes / f"{wake_no:04d}.stderr").write_text(stderr)
+        self.keep_trajectory(wake_no, t_start)
+        try:
+            raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
+        except json.JSONDecodeError:
+            raw = "invalid"
 
         acct = Portfolio.from_dict(st["account"])
         eq_before = acct.equity(prices)
         self.snapshot(wake_no, "before", acct, prices)
         weights, stops, nw, note, problems = self.parse_decision(raw, acct, prices, k)
-        if rc != 0 or meta.get("is_error"):
-            problems.append(f"本次会话异常结束（rc={rc}）")
         fills = acct.rebalance(weights, prices) if weights is not None else []
         self.append_csv("trades.csv", [{"time": ts(t), "reason": "decision", **f} for f in fills])
         problems += self.apply_stops(acct, stops, prices)
@@ -353,8 +383,10 @@ class Run:
             "decision_found": isinstance(raw, dict)}])
 
         # advance the world to the next wake, or to the hour after the first stop/take-profit
-        end = pd.Timestamp(cfg["end"])
-        t_next = min(t + pd.Timedelta(hours=nw), end)
+        end = pd.Timestamp(cfg["end"]) if cfg["end"] else None
+        t_next = t + pd.Timedelta(hours=nw)
+        if end is not None:
+            t_next = min(t_next, end)
         k_next = self.k_of(t_next)
         state0 = (acct.cash, {s: p["units"] for s, p in acct.pos.items()})
         hits = self.first_triggers(acct, k, k_next)
@@ -372,8 +404,8 @@ class Run:
                 done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
             k_next, t_next = k_wake, self.time_of(k_wake)
             reason = "；".join(done_) + "，相应持仓已平仓，提前唤醒你"
-        # hourly mark-to-market until the next wake
         h0, h1 = k // 60, k_next // 60
+        hourly = self.mkt.hourly(h1)
         rows = []
         for hh in range(h0, h1):
             end_min = (hh + 1) * 60
@@ -381,7 +413,7 @@ class Run:
             for j, c_ev, u_ev in events:
                 if j < end_min:
                     c_now, u_now = c_ev, u_ev
-            px = self.hourly["close"][:, hh]
+            px = hourly["close"][:, hh]
             eq = c_now + sum(u * px[self.sym_idx[s]] for s, u in u_now.items())
             gross = sum(abs(u * px[self.sym_idx[s]]) for s, u in u_now.items())
             rows.append({"time": self.time_of(hh * 60).strftime("%Y-%m-%d %H:%M"), "equity": round(eq, 4),
@@ -395,8 +427,10 @@ class Run:
                 break
         self.append_csv("equity_1h.csv", rows)
         st.update(t=str(t_next), reason=reason, notice="- 上次决策的问题：" + "；".join(problems) if problems else "",
-                  wake_no=wake_no, account=acct.to_dict(), done=bool(acct.liquidated or t_next >= end))
+                  wake_no=wake_no, account=acct.to_dict(),
+                  done=bool(acct.liquidated or (end is not None and t_next >= end)))
         self.save(st)
+        self.mkt.prune_minutes(self.k_of(t_next) - KEEP_MINUTES)
         return wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta
 
 
@@ -405,33 +439,44 @@ def main():
     ap.add_argument("run")
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--mirror", action="store_true", help="negate every random shock of this seed")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
-    ap.add_argument("--end", default="2027-03-09 00:00")
+    ap.add_argument("--end", default=None, help="optional simulated end time; default: open-ended")
     ap.add_argument("--cash", type=float, default=2279.77)
     ap.add_argument("--model", default="claude-opus-5-5")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-wakes", type=int, default=10**9)
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--disk-budget-gb", type=float, default=10.0, help="stop when all runs/ together exceed this")
     ap.add_argument("--keep-infra", action="store_true")
     a = ap.parse_args()
     r = Run(a.run)
     if a.init:
-        r.init(a.seed, a.coins, a.start + "+00:00", a.t0 + "+00:00", a.end + "+00:00", a.cash, a.model, a.effort)
+        r.init(a.seed, a.mirror, a.coins, a.start + "+00:00", a.t0 + "+00:00",
+               a.end + "+00:00" if a.end else None, a.cash, a.model, a.effort)
     r.load()
     r.up()
     try:
         n = 0
         while not r.state["done"] and n < a.max_wakes:
+            used = dir_bytes(ROOT / "runs") / 1e9
+            if used > a.disk_budget_gb:
+                raise StopRun(f"runs/ 已用 {used:.2f} GB，超过预算 {a.disk_budget_gb} GB")
+            if shutil.disk_usage(ROOT).free < 3e9:
+                raise StopRun("磁盘剩余不足 3 GB")
             wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta = r.step(a.timeout)
             acct = Portfolio.from_dict(r.state["account"])
             eq = acct.equity(r.prices(r.k_of(r.state["t"])))
             top = ", ".join(f"{s}:{w:+.2f}" for s, w in sorted(w_after.items(), key=lambda x: -abs(x[1]))[:6])
-            print(f"[{time.strftime('%H:%M:%S')}] wake {wake_no} @ {ts(t)} pos=[{top}] trades={len(fills)} "
-                  f"next={nw}h triggers={len(hits)} equity@next={eq:.2f} turns={meta.get('num_turns')} "
-                  f"{elapsed:.0f}s problems={problems}", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] wake {wake_no} @ {ts(t)} pos=[{top}] n={len(w_after)} "
+                  f"trades={len(fills)} next={nw}h triggers={len(hits)} equity@next={eq:.2f} "
+                  f"turns={meta.get('num_turns')} {elapsed:.0f}s problems={problems}", flush=True)
             n += 1
+        print(f"[{time.strftime('%H:%M:%S')}] STOPPED: done={r.state['done']} wakes_this_session={n}", flush=True)
+    except StopRun as e:
+        print(f"[{time.strftime('%H:%M:%S')}] STOPPED: {e}", flush=True)
     finally:
         if not a.keep_infra:
             r.down()

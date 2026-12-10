@@ -7,6 +7,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).parent))
+from run import Run  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 NS_M = 60_000_000_000
 
@@ -20,13 +23,13 @@ def corr(a, b):
 
 
 def summarise(name):
-    h = ROOT / "runs" / name / "host"
-    st = json.loads((h / "state.json").read_text())
+    r = Run(name)
+    st = r.load()
+    h = r.host
     cfg = st["cfg"]
-    coins = json.loads((h / "universe.json").read_text())
-    idx = {c["symbol"]: i for i, c in enumerate(coins)}
-    closes = np.load(h / "closes_1m.npy", mmap_mode="r")
-    t0_ns = int(np.load(h / "hourly.npz")["t0"])
+    coins = r.coins
+    idx = r.sym_idx
+    t0_ns = r.t0_ns
     dec = pd.read_csv(h / "decisions.csv")
     pos = pd.read_csv(h / "positions.csv") if (h / "positions.csv").exists() else pd.DataFrame(
         columns=["wake_no", "phase", "symbol", "units", "avg_entry", "price", "weight"])
@@ -36,16 +39,19 @@ def summarise(name):
     def k_of(t):
         return int((pd.Timestamp(t.replace(" UTC", "+00:00")).value - t0_ns) // NS_M)
 
+    k_start, k_end = k_of(cfg["t0"]), k_of(str(pd.Timestamp(st["t"])))
+    hc = r.mkt.hourly(k_end // 60)["close"]
+
     def past_ret(i, k, minutes):
-        j = k - 1 - minutes
-        if j < coins[i]["listing_minute"]:
+        """Wakes are on hour boundaries, so the price at k is the close of hour k//60 - 1."""
+        h_now, h_then = k // 60 - 1, (k - minutes) // 60 - 1
+        if h_then * 60 < coins[i]["listing_minute"]:
             return np.nan
-        return float(closes[i, k - 1] / closes[i, j] - 1)
+        return float(hc[i, h_now] / hc[i, h_then] - 1)
 
     dec["k"] = [k_of(t) for t in dec["time"]]
-    k_start, k_end = k_of(cfg["t0"]), k_of(str(pd.Timestamp(st["t"])))
     listed = [i for i, c in enumerate(coins) if c["listing_minute"] < k_start]
-    ew_index = float(np.mean([closes[i, k_end - 1] / closes[i, k_start - 1] for i in listed]) - 1)
+    ew_index = float(np.mean([hc[i, k_end // 60 - 1] / hc[i, k_start // 60 - 1] for i in listed]) - 1)
     curve = eq["equity"].to_numpy()
     final_eq = float(curve[-1]) if len(curve) else cfg["cash"]
 

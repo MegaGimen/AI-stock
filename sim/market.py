@@ -1,50 +1,139 @@
+"""Open-ended market: driftless correlated GBM generated in 30-day chunks on demand.
+Chunk c is a pure function of (seed, c, mirror), so any pruned minute data can be regenerated exactly."""
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
 MINUTES_PER_YEAR = 365 * 24 * 60
+CHUNK = 30 * 1440
+NS_H, NS_M = 3_600_000_000_000, 60_000_000_000
+FIELDS = ("open", "high", "low", "close", "volume")
 
 
-def generate_universe(seed, start, end, n_coins, out_dir, latest_listing_minute, rho_range=(0.3, 0.8)):
-    """Driftless correlated GBM: each coin's minute log-return is
-    sigma_i*sqrt(dt)*(sqrt(rho_i)*z_market + sqrt(1-rho_i)*z_i) - sigma_i^2*dt/2,
-    so every price is a martingale (E[any strategy] = 0 - costs) while coins co-move."""
-    idx = pd.date_range(start, end, freq="1min", inclusive="left", tz="UTC")
-    n_min = len(idx)
-    assert n_min % 60 == 0
-    rng = np.random.default_rng(seed)
-    dt = 1.0 / MINUTES_PER_YEAR
-    sigma = np.clip(np.exp(rng.normal(np.log(0.8), 0.35, n_coins)), 0.4, 1.8)
-    rho = rng.uniform(*rho_range, n_coins)
-    s0 = 10 ** rng.uniform(-4, 3, n_coins)
-    daily_turnover_usdt = 10 ** rng.uniform(5, 8.5, n_coins)
-    listing = np.where(rng.random(n_coins) < 0.3,
-                       rng.integers(0, latest_listing_minute // 1440, n_coins) * 1440, 0)
-    z_m = rng.standard_normal(n_min)
-    closes = np.lib.format.open_memmap(out_dir / "closes_1m.npy", mode="w+", dtype=np.float32, shape=(n_coins, n_min))
-    n_h = n_min // 60
-    hourly = {k: np.empty((n_coins, n_h)) for k in ("open", "high", "low", "close", "volume")}
-    for i in range(n_coins):
+def universe_params(seed, n_coins, latest_listing_minute, rho_range=(0.3, 0.8)):
+    rng = np.random.default_rng([seed, 0])
+    return {
+        "sigma": np.clip(np.exp(rng.normal(np.log(0.8), 0.35, n_coins)), 0.4, 1.8).tolist(),
+        "rho": rng.uniform(*rho_range, n_coins).tolist(),
+        "s0": (10 ** rng.uniform(-4, 3, n_coins)).tolist(),
+        "turnover": (10 ** rng.uniform(5, 8.5, n_coins)).tolist(),
+        "listing_minute": np.where(rng.random(n_coins) < 0.3,
+                                   rng.integers(0, latest_listing_minute // 1440, n_coins) * 1440, 0).tolist(),
+    }
+
+
+def generate_chunk(seed, c, params, start_close, mirror=False):
+    """Minute log-return of coin i: sigma_i*sqrt(dt)*(sqrt(rho_i)*z_m + sqrt(1-rho_i)*z_i) - sigma_i^2*dt/2,
+    so each price is a martingale. mirror=True negates every shock (same path statistics, opposite direction)."""
+    rng = np.random.default_rng([seed, 1, c])
+    sign = -1.0 if mirror else 1.0
+    sigma, rho, turnover = (np.asarray(params[k]) for k in ("sigma", "rho", "turnover"))
+    n, dt = len(sigma), 1.0 / MINUTES_PER_YEAR
+    n_h = CHUNK // 60
+    z_m = sign * rng.standard_normal(CHUNK)
+    closes = np.empty((n, CHUNK), dtype=np.float32)
+    hourly = {k: np.empty((n, n_h), dtype=np.float64) for k in FIELDS}
+    last = np.empty(n)
+    for i in range(n):
         step = sigma[i] * np.sqrt(dt)
-        z = np.sqrt(rho[i]) * z_m + np.sqrt(1 - rho[i]) * rng.standard_normal(n_min)
-        c = s0[i] * np.exp(np.cumsum(step * z - 0.5 * sigma[i] ** 2 * dt))
-        closes[i] = c
-        o = np.concatenate([[s0[i]], c[:-1]]).reshape(n_h, 60)
-        cm = c.reshape(n_h, 60)
-        hourly["open"][i] = o[:, 0]
-        hourly["close"][i] = cm[:, -1]
+        z = np.sqrt(rho[i]) * z_m + np.sqrt(1 - rho[i]) * sign * rng.standard_normal(CHUNK)
+        closes[i] = start_close[i] * np.exp(np.cumsum(step * z - 0.5 * sigma[i] ** 2 * dt))
+        cl = closes[i].astype(np.float64)
+        last[i] = cl[-1]
+        o = np.concatenate([[start_close[i]], cl[:-1]]).reshape(n_h, 60)
+        cm = cl.reshape(n_h, 60)
+        hourly["open"][i], hourly["close"][i] = o[:, 0], cm[:, -1]
         hourly["high"][i] = np.maximum(cm.max(1), o[:, 0])
         hourly["low"][i] = np.minimum(cm.min(1), o[:, 0])
         hret = np.abs(np.log(cm[:, -1] / o[:, 0])) / (step * np.sqrt(60))
-        usdt = daily_turnover_usdt[i] / 24 * np.exp(0.5 * rng.standard_normal(n_h)) * (0.6 + 0.4 * hret)
+        usdt = turnover[i] / 24 * np.exp(0.5 * rng.standard_normal(n_h)) * (0.6 + 0.4 * hret)
         hourly["volume"][i] = usdt / hourly["close"][i]
-    closes.flush()
-    np.savez(out_dir / "hourly.npz", t0=idx[0].value, **hourly)
-    return {"sigma": sigma.tolist(), "rho": rho.tolist(), "s0": s0.tolist(), "listing_minute": listing.tolist()}
+    return closes, hourly, last
 
 
-def hourly_frame(hourly, i, h_from, h_to, t0):
-    idx = pd.to_datetime(t0 + np.arange(h_from, h_to) * 3_600_000_000_000, utc=True)
-    return pd.DataFrame({c: hourly[c][i, h_from:h_to] for c in ("open", "high", "low", "close", "volume")}, index=idx)
+class MarketStore:
+    """host/minute/cNNNNN.npy (prunable), host/hourly/cNNNNN.npz (kept forever, small)."""
+
+    def __init__(self, host, seed, params, t0_ns, mirror):
+        self.host, self.seed, self.params, self.t0_ns, self.mirror = Path(host), seed, params, t0_ns, mirror
+        (self.host / "minute").mkdir(exist_ok=True)
+        (self.host / "hourly").mkdir(exist_ok=True)
+        self.n = len(params["sigma"])
+        self._h = {}
+        self._hourly_cache = None
+
+    def _hpath(self, c):
+        return self.host / "hourly" / f"c{c:05d}.npz"
+
+    def _mpath(self, c):
+        return self.host / "minute" / f"c{c:05d}.npy"
+
+    def n_chunks(self):
+        c = 0
+        while self._hpath(c).exists():
+            c += 1
+        return c
+
+    def _generate(self, c, write_hourly):
+        start = np.asarray(self.params["s0"]) if c == 0 else np.load(self._hpath(c - 1))["last_close"]
+        closes, hourly, last = generate_chunk(self.seed, c, self.params, start, self.mirror)
+        np.save(self._mpath(c), closes)
+        if write_hourly:
+            np.savez(self._hpath(c), last_close=last, **hourly)
+            self._hourly_cache = None
+
+    def ensure(self, k_to, minutes_from=None):
+        """Generate every chunk up to minute k_to; regenerate pruned minute files only for [minutes_from, k_to)."""
+        c_need = (k_to - 1) // CHUNK
+        for c in range(c_need + 1):
+            if not self._hpath(c).exists():
+                self._generate(c, write_hourly=True)
+        if minutes_from is not None:
+            for c in range(minutes_from // CHUNK, c_need + 1):
+                if not self._mpath(c).exists():
+                    self._generate(c, write_hourly=False)
+
+    def prune_minutes(self, k_keep_from):
+        for p in (self.host / "minute").glob("c*.npy"):
+            c = int(p.stem[1:])
+            if (c + 1) * CHUNK <= k_keep_from:
+                p.unlink()
+
+    def minutes(self, i, k_from, k_to):
+        self.ensure(k_to, minutes_from=k_from)
+        out = []
+        for c in range(k_from // CHUNK, (k_to - 1) // CHUNK + 1):
+            a = np.load(self._mpath(c), mmap_mode="r")
+            lo, hi = max(k_from - c * CHUNK, 0), min(k_to - c * CHUNK, CHUNK)
+            out.append(np.asarray(a[i, lo:hi], dtype=float))
+        return np.concatenate(out)
+
+    def price_at(self, k):
+        """Close of minute k-1 for every coin, i.e. the last traded price at time index k."""
+        self.ensure(k, minutes_from=k - 1)
+        c = (k - 1) // CHUNK
+        return np.asarray(np.load(self._mpath(c), mmap_mode="r")[:, (k - 1) - c * CHUNK], dtype=float)
+
+    def hourly(self, h_to):
+        self.ensure(h_to * 60)
+        if self._hourly_cache is None or self._hourly_cache["close"].shape[1] < h_to:
+            parts = [np.load(self._hpath(c)) for c in range(self.n_chunks())]
+            self._hourly_cache = {k: np.concatenate([p[k] for p in parts], axis=1) for k in FIELDS}
+        return self._hourly_cache
+
+    def hourly_close_at(self, k):
+        """Close at minute k-1 for every coin when k is on an hour boundary (works after pruning)."""
+        assert k % 60 == 0
+        return self.hourly(k // 60)["close"][:, k // 60 - 1]
+
+    def time_of(self, k):
+        return pd.Timestamp(self.t0_ns + k * NS_M, tz="UTC")
+
+
+def frame(hourly, i, h_from, h_to, t0_ns):
+    idx = pd.to_datetime(t0_ns + np.arange(h_from, h_to) * NS_H, utc=True)
+    return pd.DataFrame({c: hourly[c][i, h_from:h_to] for c in FIELDS}, index=idx)
 
 
 def resample(df, rule):
@@ -52,9 +141,8 @@ def resample(df, rule):
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
 
 
-def minute_bars(closes_row, k_from, k_to, t0, rule):
-    c = pd.Series(closes_row[k_from:k_to].astype(float),
-                  index=pd.to_datetime(t0 + np.arange(k_from, k_to) * 60_000_000_000, utc=True))
+def minute_bars(closes, k_from, t0_ns, rule):
+    c = pd.Series(closes, index=pd.to_datetime(t0_ns + np.arange(k_from, k_from + len(closes)) * NS_M, utc=True))
     o = c.shift(1).fillna(c.iloc[0])
     df = pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c), "close": c, "volume": 0.0})
     return resample(df, rule).drop(columns="volume")
