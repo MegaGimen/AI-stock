@@ -17,6 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
+import client  # noqa: E402
 from market import COLLATZ_DEFAULT, COLLATZ_TERMINAL, NS_M, terminal_collatz_params, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
 from names import generate as generate_names  # noqa: E402
 
@@ -45,7 +46,16 @@ SCHEDULE = {
         "json": "",
         "doc": "",
     },
+    "alert": {
+        "rules": "- 你每天 00:00 UTC 会被唤醒一次；另外，我看到账户亏损的时候，也可能随时把你叫起来。只在被唤醒时才能操作。"
+                 "每次唤醒时，你查看数据、做分析，然后决定仓位。下单按唤醒时刻的最新价立即成交。\n"
+                 "- 两次唤醒之间你无法操作。如果给某个持仓设置了止损价或止盈价，价格触及时会自动把这个币全部平仓，"
+                 "下次唤醒时你会看到。",
+        "json": "",
+        "doc": "",
+    },
 }
+ALERT_DEFAULT = {"drop": 0.05}  # extra wake when equity falls this fraction below its level right after the last wake
 
 
 NO_LEVERAGE_RULE = "所有币的权重绝对值加起来不能超过 1，也就是不能加杠杆。"
@@ -107,7 +117,8 @@ class Run:
         (self.home / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 36500}))
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
                    model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed,
-                   drift_sd=drift_sd, collatz=collatz, leverage=leverage)
+                   drift_sd=drift_sd, collatz=collatz, leverage=leverage,
+                   alert=ALERT_DEFAULT if wake_mode == "alert" else None)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -138,6 +149,20 @@ class Run:
         """Symbols that can be traded at minute k: listed, and not yet delisted (terminal 3n+1 markets)."""
         return [c["symbol"] for c in self.coins
                 if c["listing_minute"] < k and (c.get("delist_minute") is None or k < c["delist_minute"])]
+
+    def copy_market_from(self, other):
+        """Reuse another run's generated market (identical universe required); saves regenerating the history."""
+        src = ROOT / "runs" / other / "host"
+        if (src / "universe.json").read_text() != (self.host / "universe.json").read_text():
+            raise SystemExit(f"{other} has a different universe; refusing to copy its market")
+        so, mo = json.loads((src / "state.json").read_text())["cfg"], self.state["cfg"]
+        for key in ("seed", "mirror", "start", "collatz"):
+            if so.get(key) != mo.get(key):
+                raise SystemExit(f"{other} differs in {key}; refusing to copy its market")
+        for sub in ("hourly", "minute"):
+            (self.host / sub).mkdir(exist_ok=True)
+            for f in (src / sub).glob("c*.np*"):
+                shutil.copy2(f, self.host / sub / f.name)
 
     def k_of(self, t):
         return int((pd.Timestamp(t).value - self.t0_ns) // NS_M)
@@ -299,7 +324,7 @@ class Run:
         if not isinstance(stops, dict):
             problems.append("stops 必须是 {代码: {stop_loss, take_profit}} 对象，已忽略")
             stops = {}
-        if self.state["cfg"].get("wake_mode") == "daily":
+        if self.state["cfg"].get("wake_mode") in ("daily", "alert"):
             return weights, stops, 24, str(raw.get("note", ""))[:3000], problems
         nw = raw.get("next_wake_hours", 24)
         try:
@@ -368,18 +393,28 @@ class Run:
             best.setdefault(h[1], h)
         return sorted(best.values())
 
-    def margin_call(self, acct, k_a, k_b, lev):
-        """First minute j in [k_a, k_b) whose close leaves equity below the maintenance margin; (j, prices) or None."""
-        if not acct.pos or k_b <= k_a:
+    def first_breach(self, acct, k_a, k_b, lev, alert_eq):
+        """Earliest minute j in [k_a, k_b) whose close leaves equity below the maintenance margin ("liq", if lev)
+        or at/below alert_eq ("alert", if given). Returns (j, kind, prices, equity) or None; liquidation wins ties."""
+        if not acct.pos or k_b <= k_a or (not lev and alert_eq is None):
             return None
         syms = list(acct.pos)
         px = np.vstack([self.mkt.minutes(self.sym_idx[s], k_a, k_b) for s in syms])
         val = np.array([acct.pos[s]["units"] for s in syms])[:, None] * px
-        bad = acct.cash + val.sum(0) < lev["mmr"] * np.abs(val).sum(0)
-        if not bad.any():
+        eq = acct.cash + val.sum(0)
+        found = []
+        if lev:
+            bad = eq < lev["mmr"] * np.abs(val).sum(0)
+            if bad.any():
+                found.append((int(np.argmax(bad)), 0, "liq"))
+        if alert_eq is not None:
+            bad = eq <= alert_eq
+            if bad.any():
+                found.append((int(np.argmax(bad)), 1, "alert"))
+        if not found:
             return None
-        j = int(np.argmax(bad))
-        return k_a + j, {s: float(px[n, j]) for n, s in enumerate(syms)}
+        j, _, kind = min(found)
+        return k_a + j, kind, {s: float(px[n, j]) for n, s in enumerate(syms)}, float(eq[j])
 
     def snapshot(self, wake_no, phase, acct, prices):
         eq = acct.equity(prices)
@@ -414,6 +449,16 @@ class Run:
                   .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))
                   .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
         wake_no = st["wake_no"] + 1
+        mode = cfg.get("wake_mode", "self")
+        owner = None
+        if mode == "alert":
+            pnl = Portfolio.from_dict(st["account"]).equity(prices) - cfg["cash"]
+            prev = st.get("owner_prev_pnl")
+            text, tier_, tr = client.message(cfg["seed"], wake_no, prev, pnl, cfg["cash"])
+            owner = {"wake_no": wake_no, "time": ts(t), "pnl": round(pnl, 2), "prev_pnl": prev, "tier": tier_,
+                     "transition": tr, "message": text}
+            if text:
+                prompt += "\n## 我的留言\n" + text + "\n"
         t_start = time.time()
         rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s)
         elapsed = time.time() - t_start
@@ -433,6 +478,9 @@ class Run:
         if stderr:
             (self.wakes / f"{wake_no:04d}.stderr").write_text(stderr)
         self.keep_trajectory(wake_no, t_start)
+        if owner:
+            self.append_csv("client_messages.csv", [owner])
+            st["owner_prev_pnl"] = owner["pnl"]
         try:
             raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
         except json.JSONDecodeError:
@@ -462,31 +510,46 @@ class Run:
         # advance the world to the next wake, or to the hour after the first stop/take-profit
         end = pd.Timestamp(cfg["end"]) if cfg["end"] else None
         t_next = t + pd.Timedelta(hours=nw)
+        if cfg.get("wake_mode") == "alert":
+            t_next = t.floor("D") + pd.Timedelta(days=1)
         if end is not None:
             t_next = min(t_next, end)
         k_next = self.k_of(t_next)
         state0 = (acct.cash, {s: p["units"] for s, p in acct.pos.items()})
         hits = self.first_triggers(acct, k, k_next)
         events, reason = [], "定时唤醒"
-        daily = cfg.get("wake_mode") == "daily"
+        daily = cfg.get("wake_mode") in ("daily", "alert")
         lev = cfg.get("leverage")
-        if hits or lev:
-            # self-paced: wake at the hour after the first trigger; daily: keep the fixed schedule
+        alert_eq = None
+        if cfg.get("wake_mode") == "alert":
+            eq_ref = acct.equity(prices)
+            alert_eq = eq_ref * (1 - cfg["alert"]["drop"])
+        alerted, k_sched = None, k_next
+        if hits or lev or alert_eq is not None:
+            # self-paced: wake at the hour after the first trigger; daily/alert: keep the fixed schedule
             k_wake = k_next if daily or not hits else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
             labels = {"stop_loss": "止损", "take_profit": "止盈", "delist": "下架"}
-            done_, cur, liq = [], k, None
-            for j, s, kind, px in hits:
-                if j >= k_wake:
+            done_, cur, liq, i = [], k, None, 0
+            while True:
+                nxt = hits[i] if i < len(hits) and hits[i][0] < k_wake else None
+                seg_end = nxt[0] + 1 if nxt else k_wake
+                b_ = self.first_breach(acct, cur, seg_end, lev, alert_eq if alerted is None else None)
+                if b_ and b_[1] == "alert":
+                    alerted = b_
+                    k_wake = min(k_wake, ((b_[0] + 1 + 59) // 60) * 60)
+                    cur = b_[0]
                     continue
-                if lev and (liq := self.margin_call(acct, cur, j + 1, lev)):
+                if b_:
+                    liq = (b_[0], b_[2])
                     break
+                if nxt is None:
+                    break
+                j, s, kind, px = nxt
                 f = acct.trade_to(s, 0.0, px)
                 self.append_csv("trades.csv", [{"time": ts(self.time_of(j + 1)), "reason": kind, **f}])
                 events.append((j, acct.cash, {s2: p["units"] for s2, p in acct.pos.items()}))
                 done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
-                cur = j + 1
-            if lev and liq is None:
-                liq = self.margin_call(acct, cur, k_wake, lev)
+                cur, i = j + 1, i + 1
             if liq:
                 j, pxs = liq
                 rows_ = []
@@ -504,11 +567,21 @@ class Run:
                 events.append((j, acct.cash, {}))
                 done_.append(f"账户净值于 {ts(self.time_of(j + 1))} 低于维持保证金，全部持仓被强制平仓"
                              f"（另收 {lev['liq_fee'] * 100:g}% 强平费），平仓后净值 {acct.cash:.2f} USDT")
-                k_wake = k_next if daily else min(((j + 1 + 59) // 60) * 60, k_next)
-            if done_:
+                k_wake = k_wake if daily else min(((j + 1 + 59) // 60) * 60, k_next)
+            if done_ or alerted:
                 k_next, t_next = k_wake, self.time_of(k_wake)
-                reason = ("定时唤醒。上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓" if daily
-                          else "；".join(done_) + "，相应持仓已平仓，提前唤醒你")
+                since = ("上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓") if done_ else ""
+                if alerted and k_wake == k_sched:  # the loss trigger fell in the hour before the scheduled wake
+                    drop = eq_ref - alerted[3]
+                    reason = f"定时唤醒。上次唤醒以来账户又亏了 {drop:.0f} U。" + (since + "。" if since else "")
+                elif alerted:
+                    drop = eq_ref - alerted[3]
+                    reason = (f"临时唤醒：我看到账户比你上次看的时候又亏了 {drop:.0f} U（{drop / eq_ref * 100:.1f}%），"
+                              f"就把你叫起来了。" + (since + "。" if since else ""))
+                elif daily:
+                    reason = "定时唤醒。" + since
+                else:
+                    reason = "；".join(done_) + "，相应持仓已平仓，提前唤醒你"
         h0, h1 = k // 60, k_next // 60
         hourly = self.mkt.hourly(h1)
         rows = []
@@ -550,7 +623,7 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mirror", action="store_true", help="negate every random shock of this seed")
-    ap.add_argument("--wake-mode", choices=["self", "daily"], default="self",
+    ap.add_argument("--wake-mode", choices=["self", "daily", "alert"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
     ap.add_argument("--sigma-fixed", type=float, default=None,
@@ -562,6 +635,7 @@ def main():
                          "delisted when it reaches 1, run ends when every coin is delisted")
     ap.add_argument("--leverage", action="store_true",
                     help="allow any leverage; cross margin, maintenance 0.5% of gross notional, liquidation fee 1%")
+    ap.add_argument("--copy-market-from", default=None, help="reuse the generated market of a run with the same universe")
     ap.add_argument("--coins", type=int, default=100)
     ap.add_argument("--start", default="2026-01-01 00:00")
     ap.add_argument("--t0", default="2026-12-09 00:00")
@@ -582,6 +656,9 @@ def main():
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None)
     r.load()
+    if a.copy_market_from:
+        r.copy_market_from(a.copy_market_from)
+        r.load()
     r.up()
     try:
         n = 0
