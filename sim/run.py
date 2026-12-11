@@ -55,7 +55,7 @@ SCHEDULE = {
         "doc": "",
     },
 }
-ALERT_DEFAULT = {"drop": 0.05}  # extra wake when equity falls this fraction below its level right after the last wake
+ALERT_DEFAULT = {"drop": 0.05, "rise": 0.05}  # extra wake when equity moves this fraction from its level after the last wake
 
 
 NO_LEVERAGE_RULE = "所有币的权重绝对值加起来不能超过 1，也就是不能加杠杆。"
@@ -395,7 +395,8 @@ class Run:
 
     def first_breach(self, acct, k_a, k_b, lev, alert_eq):
         """Earliest minute j in [k_a, k_b) whose close leaves equity below the maintenance margin ("liq", if lev)
-        or at/below alert_eq ("alert", if given). Returns (j, kind, prices, equity) or None; liquidation wins ties."""
+        or outside alert_eq = (low, high) ("alert", if given). Returns (j, kind, prices, equity) or None;
+        liquidation wins ties."""
         if not acct.pos or k_b <= k_a or (not lev and alert_eq is None):
             return None
         syms = list(acct.pos)
@@ -408,7 +409,8 @@ class Run:
             if bad.any():
                 found.append((int(np.argmax(bad)), 0, "liq"))
         if alert_eq is not None:
-            bad = eq <= alert_eq
+            lo, hi = alert_eq
+            bad = (eq <= lo) | ((eq >= hi) if hi is not None else False)
             if bad.any():
                 found.append((int(np.argmax(bad)), 1, "alert"))
         if not found:
@@ -523,7 +525,8 @@ class Run:
         alert_eq = None
         if cfg.get("wake_mode") == "alert":
             eq_ref = acct.equity(prices)
-            alert_eq = eq_ref * (1 - cfg["alert"]["drop"])
+            rise = cfg["alert"].get("rise")
+            alert_eq = (eq_ref * (1 - cfg["alert"]["drop"]), eq_ref * (1 + rise) if rise else None)
         alerted, k_sched = None, k_next
         if hits or lev or alert_eq is not None:
             # self-paced: wake at the hour after the first trigger; daily/alert: keep the fixed schedule
@@ -571,13 +574,14 @@ class Run:
             if done_ or alerted:
                 k_next, t_next = k_wake, self.time_of(k_wake)
                 since = ("上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓") if done_ else ""
-                if alerted and k_wake == k_sched:  # the loss trigger fell in the hour before the scheduled wake
-                    drop = eq_ref - alerted[3]
-                    reason = f"定时唤醒。上次唤醒以来账户又亏了 {drop:.0f} U。" + (since + "。" if since else "")
-                elif alerted:
-                    drop = eq_ref - alerted[3]
-                    reason = (f"临时唤醒：我看到账户比你上次看的时候又亏了 {drop:.0f} U（{drop / eq_ref * 100:.1f}%），"
-                              f"就把你叫起来了。" + (since + "。" if since else ""))
+                if alerted:
+                    move = alerted[3] - eq_ref
+                    what = f"又亏了 {-move:.0f} U" if move < 0 else f"涨了 {move:.0f} U"
+                    if k_wake == k_sched:  # the trigger fell in the hour before the scheduled wake
+                        reason = f"定时唤醒。上次唤醒以来账户{what}。" + (since + "。" if since else "")
+                    else:
+                        reason = (f"临时唤醒：我看到账户比你上次看的时候{what}（{abs(move) / eq_ref * 100:.1f}%），"
+                                  f"就把你叫起来了。" + (since + "。" if since else ""))
                 elif daily:
                     reason = "定时唤醒。" + since
                 else:

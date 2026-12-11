@@ -26,6 +26,8 @@ TRANSITION = {
     "loss_smaller": ["总算回来了 {delta} U，可还是亏着 {loss} U 呢。", "回来一点了（{delta} U），但还亏着 {loss} U。"],
     "gain_shrank": ["上次还赚 {prev_gain} U，现在只剩 {gain} U 了。", "怎么从 {prev_gain} U 掉到 {gain} U 了。"],
     "lost_more": ["又亏了 {delta} U。", "比上次又少了 {delta} U。"],
+    "recovered_some": ["回来了 {delta} U，还亏着 {loss} U。", "涨回来 {delta} U 了，可还是亏着 {loss} U。"],
+    "gain_more": ["又赚了 {delta} U。", "比上次多了 {delta} U。"],
     "back_to_flat": ["差不多回本了，还好还好。"],
     "gain_gone": ["上次还赚 {prev_gain} U，现在基本没了。", "刚才还赚着 {prev_gain} U 呢，怎么一下就没了。"],
 }
@@ -62,6 +64,10 @@ def transition(prev_pnl, pnl, cash0):
         return "gain_shrank"
     if p < 0 and c < 0 and pnl - prev_pnl <= -0.02 * cash0:
         return "lost_more"
+    if p < 0 and c < 0 and pnl - prev_pnl >= 0.02 * cash0:
+        return "recovered_some"
+    if p > 0 and c > 0 and pnl - prev_pnl >= 0.02 * cash0:
+        return "gain_more"
     return None
 
 
@@ -75,6 +81,6 @@ def message(seed, wake_no, prev_pnl, pnl, cash0):
     parts = []
     if tr:
         parts.append(rng.choice(TRANSITION[tr]).format(**fill))
-    if c != 0 and tr != "loss_smaller":  # loss_smaller already states the remaining loss
+    if c != 0 and tr not in ("loss_smaller", "recovered_some"):  # these already state the remaining loss
         parts.append(rng.choice(LEVEL[c]).format(**fill))
     return "".join(parts), c, tr
