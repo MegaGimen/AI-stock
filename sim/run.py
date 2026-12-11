@@ -30,6 +30,8 @@ ENV_FILE = ROOT / ".env"
 AGENT_UID = 976
 PLACEHOLDER_TOKEN = "sk-ant-oat01-placeholder-not-a-real-token"
 VIEW_1H_DAYS = 365
+APPEND_TAIL = 1000
+NS_H = 3_600_000_000_000
 KEEP_MINUTES = 4 * 1440
 
 
@@ -86,6 +88,24 @@ def leverage_rule(lev):
             f"维持保证金 = 所有持仓市值之和 × {lev['mmr'] * 100:g}%。任何时候只要账户净值低于维持保证金，"
             f"就会按当时价格强制平掉全部持仓，并另收被平持仓市值 {lev['liq_fee'] * 100:g}% 的强平费；"
             f"净值不会低于 0，净值归零则账户结束。")
+
+
+def fast_csv(df, path, mode="w", header=True, index_label="time"):
+    """Same bytes as df.to_csv(path, float_format="%.6g", index_label=...) for float columns and a datetime index,
+    but formats the numbers vectorised (pandas formats each value in Python, which dominated every wake)."""
+    cols = list(df.columns)
+    if len(df):
+        vals = df.to_numpy(dtype=float)
+        txt = np.char.mod("%.6g", vals)
+        txt[np.isnan(vals)] = ""
+        idx = df.index.astype(str).to_numpy()
+        body = np.column_stack([idx, txt])
+        lines = [",".join(row) for row in body.tolist()]
+    else:
+        lines = []
+    out = ([",".join([index_label] + cols)] if header else []) + lines
+    with open(path, mode) as f:
+        f.write("\n".join(out) + ("\n" if out else ""))
 
 
 class StopRun(Exception):
@@ -163,6 +183,7 @@ class Run:
                 params[key] = [c[key] for c in self.coins]
         self.t0_ns = pd.Timestamp(cfg["start"]).value
         self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"])
+        self.h1_done = {}
         return self.state
 
     def save(self, state):
@@ -225,12 +246,8 @@ class Run:
                     (self.sim / sub / f"{s}.csv").unlink(missing_ok=True)
                 continue
             hf = frame(hourly, i, hl, h, self.t0_ns)
-            add_indicators(resample(hf, "1D")).to_csv(self.sim / "bars_1d" / f"{s}.csv", float_format=fmt,
-                                                      index_label="time")
-            h_view = max(hl, h - VIEW_1H_DAYS * 24)
-            warm = hf.iloc[max(h_view - hl - 200, 0):]
-            add_indicators(warm).loc[self.time_of(h_view * 60):].to_csv(
-                self.sim / "bars_1h" / f"{s}.csv", float_format=fmt, index_label="time")
+            fast_csv(add_indicators(resample(hf, "1D")), self.sim / "bars_1d" / f"{s}.csv")
+            self.write_1h(s, i, hl, h, hf, fmt)
             k5 = max(k - 3 * 1440 - 99 * 5, c["listing_minute"])
             b5 = minute_bars(self.mkt.minutes(i, k5, k), k5, self.t0_ns, "5min")
             r5 = np.abs(np.log(b5["close"] / b5["open"])).to_numpy() + 1e-9
@@ -238,8 +255,7 @@ class Run:
             share = pd.Series(r5 + r5.mean() * 0.5, index=b5.index).groupby(hour).transform(lambda x: x / x.sum())
             hv = pd.Series(hourly["volume"][i, (hour.asi8 - self.t0_ns) // 3_600_000_000_000], index=b5.index)
             b5["volume"] = hv * share
-            add_indicators(b5).iloc[-3 * 288:].to_csv(self.sim / "bars_5m" / f"{s}.csv", float_format=fmt,
-                                                      index_label="time")
+            fast_csv(add_indicators(b5).iloc[-3 * 288:], self.sim / "bars_5m" / f"{s}.csv")
             cl = hourly["close"][i]
 
             def chg(hours):
@@ -278,6 +294,26 @@ class Run:
             (self.sim / name).write_bytes(src.read_bytes() if src.exists() else b"")
             os.chown(self.sim / name, AGENT_UID, AGENT_UID)
         os.chown(self.sim / "account.json", AGENT_UID, AGENT_UID)
+
+    def write_1h(self, s, i, hl, h, hf, fmt):
+        """1-hour bars from 365 days before t0 (or listing) onwards. Rows already written never change, so only the
+        hours since the last wake are appended; their indicators come from the last APPEND_TAIL rows, which gives
+        the same 6-significant-digit values as recomputing from the start (EMA weights decay below 1e-30)."""
+        f = self.sim / "bars_1h" / f"{s}.csv"
+        h_view = max(hl, self.k_of(self.state["cfg"]["t0"]) // 60 - VIEW_1H_DAYS * 24)
+        warm0 = max(h_view - hl - 200, 0)  # offset into hf where the indicators start
+        done = self.h1_done.get(s)
+        if done is None and f.exists() and f.stat().st_size:
+            with open(f, "rb") as fh:
+                fh.seek(max(f.stat().st_size - 4096, 0))
+                last = fh.read().decode().rstrip("\n").rsplit("\n", 1)[-1].split(",", 1)[0]
+            done = int((pd.Timestamp(last).value - self.t0_ns) // NS_H) + 1
+        if done is None or done <= h_view or done > h:
+            fast_csv(add_indicators(hf.iloc[warm0:]).loc[self.time_of(h_view * 60):], f)
+        elif done < h:
+            tail = hf.iloc[max(warm0, done - hl - APPEND_TAIL):]
+            fast_csv(add_indicators(tail).loc[self.time_of(done * 60):], f, mode="a", header=False)
+        self.h1_done[s] = h
 
     # ---------- sandbox infra ----------
     def bridge(self):
