@@ -618,7 +618,8 @@ class Run:
                 pos = [{"symbol": s, "weight": q["units"] * prices[s] / eq if eq > 0 else 0,
                         "upnl": (prices[s] - q["avg_entry"]) * q["units"]} for s, q in acct.pos.items()]
                 view = alice.app_view(cfg["cash"], eq, st.get("owner_prev_pnl"), peak, low, pos, alerts)
-                msg, ended, rejected = alice.speak(self.run_investor, alice.build_prompt(view, why, history, current))
+                msg, ended, rejected = alice.speak(self.run_investor, alice.build_prompt(view, why, history, current),
+                                                   used=alice.used_openings(history, current))
                 for r_ in rejected:
                     self.append_jsonl("investor_rejects.jsonl", {"wake_no": wake_no, "round": rnd, **r_})
                 self.append_jsonl("chat.jsonl", {"wake_no": wake_no, "round": rnd, "time": ts(t), "speaker": "Alice",

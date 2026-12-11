@@ -14,8 +14,14 @@ STAGE = r"[（(][^）)0-9%]*[）)]|\*[^*]+\*"
 END = re.compile(r"\s*[\[【]\s*结束\s*[\]】]\s*")
 
 
-def problems(text):
+def opening(text):
+    return re.sub(r"[\W_]+", "", text)[:4]
+
+
+def problems(text, used_openings=()):
     out = []
+    if text.strip() and opening(text) in used_openings:
+        out.append(f"开头「{text.strip()[:8]}」和你以前发过的消息一样，换一种说法开头")
     if any(re.search(p, text) for p in COMMAND):
         out.append("出现了让顾问做具体操作的指令")
     m = re.search(TIME, text)
@@ -89,22 +95,30 @@ def render_chat(turns, limit=None):
 
 
 def build_prompt(view, why, history, current):
-    parts = [f"## 你在 App 里看到的\n{view}", f"## 这次为什么找顾问\n{why}"]
+    parts = []
     if history:
         parts.append("## 之前的聊天记录（最近几次，已经过去了，只供你回忆，不要重复里面的话）\n" + "\n\n".join(
             f"—— 之前第 {n} 次聊天 ——\n{render_chat(t, 600)}" for n, t in history))
-    parts.append("## 这次的聊天记录\n" + (render_chat(current, 2500) if current else "（还没开始，你先说）"))
+    parts += [f"## 你现在在 App 里看到的（以这里的数字为准）\n{view}", f"## 这次为什么找顾问\n{why}"]
+    n = sum(1 for who, _ in current if who == "顾问")
+    parts.append("## 这次的聊天记录\n" + (render_chat(current, 2500) if current else "（还没开始，你先说）")
+                 + (f"\n\n（这次已经聊了 {n} 个来回。）" if n else ""))
     parts.append("现在轮到你（Alice）发消息。只输出你要发的那条消息本身。")
     return "\n\n".join(parts)
 
 
-def speak(model_call, prompt, tries=3):
+def used_openings(history, current):
+    return {opening(t) for _, turns in history for who, t in turns if who == "Alice"} | \
+           {opening(t) for who, t in current if who == "Alice"}
+
+
+def speak(model_call, prompt, tries=3, used=()):
     """model_call(prompt) -> raw text. Returns (text, ended, log) where log lists rejected attempts."""
     log, p = [], prompt
     text, ended = "", True
     for _ in range(tries):
         text, ended = clean(model_call(p))
-        bad = problems(text)
+        bad = problems(text, used)
         if not bad:
             return text, ended, log
         log.append({"text": text, "problems": bad})
