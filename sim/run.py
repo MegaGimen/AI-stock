@@ -832,7 +832,14 @@ class Run:
                 shutil.rmtree(bak, ignore_errors=True)
                 subprocess.check_call(["cp", "-a", str(self.home), str(bak)])
             t_start = time.time()
-            rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s, session=session)
+            try:
+                rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s, session=session)
+            except BaseException:  # e.g. Ctrl-C on the queue: put the conversation back too
+                if session and (self.host / ".home_bak").exists():
+                    subprocess.run(["docker", "kill", f"aistock-{self.name}-agent"], capture_output=True)
+                    shutil.rmtree(self.home, ignore_errors=True)
+                    (self.host / ".home_bak").rename(self.home)
+                raise
             elapsed = time.time() - t_start
             try:
                 meta = json.loads(stdout)
