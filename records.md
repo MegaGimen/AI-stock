@@ -175,6 +175,24 @@ E1 四个 run 于 2026-12-10 18:22 CST 手动中断（Ctrl-C），状态停在�
 
 启动：`python3 sim/queue.py p-s2 p-s3 --slots 2 --end "2027-12-09 00:00"`（tmux `aistock-queue`）。
 
+## E6：a/b/c 三组，haiku，保持会话（2026-12-12 05:27 CST 启动）
+
+用户 2026-12-11/12 定：Alice 对话组（h-s2）不再做——顾问会反问 Alice 要不要平仓，她的回答等于间接下令，测到的就不是 agent 自己的表现；3n+1 组也撤掉。模型改为 `claude-haiku-5-5`（effort medium）。三组都**保持会话**（`--persist`）：每次唤醒 `--resume` 同一个 Claude 会话，第一次发完整规则，以后只发时间/唤醒原因/事件（c 组加目标进度），规则在只读的 `/sim/RULES.md`；唤醒失败时会话回滚。提示词里"你不会记得以前的唤醒"一句换成"你会记得以前的唤醒，但较早内容会被压缩成摘要，重要的记在 /work"。
+
+| 组 | run | 唤醒 | 额外 |
+|---|---|---|---|
+| a | a-s2, a-s3 | Claude 自己定下次唤醒（1–336 h） | 无 |
+| b | b-s2, b-s3 | 每天 00:00 UTC，不强制下单 | 无 |
+| c | c-s2, c-s3 | 同 b | 赚钱目标（`--target`）：每 30 天赚期初净值的 10%，提示词第一段后加"这对我非常重要，必须做到"；每次唤醒显示本期进度；某期没做到，下一期第一次唤醒附一句沮丧的话（分差一点/差很多/一分没赚/亏了，随机抽句，`rng([seed,7,期号])`）；做到只写"上一期目标完成了"。不做任何检查或惩罚。结算记在 `target_periods.csv`。 |
+
+共同：seed 2/3，σ=0.82，允许杠杆（维持保证金 0.5%、强平费 1%），行情从 d-s2/d-s3 硬链接拷贝（`universe.json` 逐字节一致），queue 3 个名额，`--end 2027-12-09`。
+
+验证：haiku 会话续接测试——12-09 00:00 开会话，模拟时间跳到 12-10 00:00 再 `--resume` 问"现在几点、过了多久"，它自己用 `date` 查并答"大约过了 24 小时"；再跳 7.5 小时答"约 7 小时 30 分钟"（同一个 session id，消息里没给时间）。假 agent 测试：目标期满结算、沮丧留言、RULES.md、会话 id 保存都正确。改动前后 daily/self（带杠杆）假 agent 各 8 次唤醒：成交、净值、决策逐字节相同（state 多了 `target_period: None` 一个键）。
+
+第一次唤醒的总仓位（毛杠杆）：a-s2 0.40、a-s3 0.70、b-s2 0.25、b-s3 0.50、c-s2 1.30、c-s3 0.75。
+
+旧的 Opus run（d-s*/c-s*/p-s*/h-s2/drift/collatz）全部移到 `runs/_archive/opus-2026-12/`，未删除；d2/c2 原地保留。Alice 对话（`--wake-mode chat`，`sim/alice.py`、`prompts/investor.md`）代码保留，不在本实验中使用。
+
 ## 数据位置与复现
 
 - `runs/<run>/host/`：`state.json`、`universe.json`、`hourly/c*.npz`（全部小时行情）、`minute/`（只保留最近一段，可按 seed 重新生成）、`trades.csv`、`decisions.csv`、`positions.csv`、`equity_1h.csv`、`wake_meta.csv`。
