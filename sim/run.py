@@ -617,7 +617,8 @@ class Run:
                 peak, low = self.equity_range(eq)
                 pos = [{"symbol": s, "weight": q["units"] * prices[s] / eq if eq > 0 else 0,
                         "upnl": (prices[s] - q["avg_entry"]) * q["units"]} for s, q in acct.pos.items()]
-                view = alice.app_view(cfg["cash"], eq, st.get("owner_prev_pnl"), peak, low, pos, alerts)
+                view = alice.app_view(cfg["cash"], eq, st.get("owner_prev_pnl"), peak, low, pos, alerts,
+                                      st.get("interval_equity"))
                 msg, ended, rejected = alice.speak(self.run_investor, alice.build_prompt(view, why, history, current),
                                                    used=alice.used_openings(history, current))
                 for r_ in rejected:
@@ -894,6 +895,7 @@ class Run:
             notice += ("\n" if notice else "") + "- 自上次唤醒以来已下架、不再交易的币：" + "、".join(gone)
         all_gone = not self.tradable(k_next)
         st.update(t=str(t_next), reason=reason, notice=notice, trigger=trigger,
+                  interval_equity=[max(r_["equity"] for r_ in rows), min(r_["equity"] for r_ in rows)] if rows else None,
                   wake_no=wake_no, account=acct.to_dict(),
                   done=bool(acct.liquidated or all_gone or (end is not None and t_next >= end)))
         self.save(st)

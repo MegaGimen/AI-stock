@@ -22,7 +22,10 @@ def problems(text, used_openings=()):
     out = []
     if text.strip() and opening(text) in used_openings:
         out.append(f"开头「{text.strip()[:8]}」和你以前发过的消息一样，换一种说法开头")
-    if any(re.search(p, text) for p in COMMAND):
+    # questions ("要不要全清了？") are allowed; only statements are checked for orders
+    sentences = [x for x in re.split(r"[。！!？?\n…]+", text) if x.strip()]
+    asks = re.compile(r"要不要|该不该|应不应该|是不是|能不能|会不会|吗|呢|怎么办")
+    if any(re.search(p, x) for x in sentences if not asks.search(x) for p in COMMAND):
         out.append("出现了让顾问做具体操作的指令")
     m = re.search(TIME, text)
     if m:
@@ -30,6 +33,9 @@ def problems(text, used_openings=()):
     m = re.search(STAGE, text)
     if m:
         out.append(f"出现了旁白或动作描写「{m.group(0)}」")
+    m = re.search(r"角色|扮演|作为\s*Alice|是\s*Alice|发给顾问|以下是|消息[：:]", text)
+    if m:
+        out.append(f"出戏了「{m.group(0)}」：只写 Alice 发出的消息本身")
     if not text.strip():
         out.append("消息是空的")
     return out
@@ -47,12 +53,15 @@ def signed(x):
     return f"赚 {x:.0f} U" if x >= 0 else f"亏 {-x:.0f} U"
 
 
-def app_view(cash0, eq, prev_pnl, peak, low, positions, alerts):
+def app_view(cash0, eq, prev_pnl, peak, low, positions, alerts, since=None):
     pnl = eq - cash0
     lines = [f"- 账户净值 {eq:.2f} U（本金 {cash0:.2f} U），累计{signed(pnl)}（{pnl / cash0 * 100:+.1f}%）"]
     if prev_pnl is not None:
         d = pnl - prev_pnl
         lines.append(f"- 上次和顾问聊完的时候累计{signed(prev_pnl)}；到现在{'多赚了' if d >= 0 else '又亏了'} {abs(d):.0f} U")
+    if since:
+        hi, lo = since
+        lines.append(f"- 上次聊完以后，最好的时候累计{signed(hi - cash0)}，最差的时候累计{signed(lo - cash0)}")
     lines.append(f"- 开户以来净值最高 {peak:.0f} U，最低 {low:.0f} U")
     if not positions:
         lines.append("- 持仓：现在没有任何持仓，全是现金")
