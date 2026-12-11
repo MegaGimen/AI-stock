@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +19,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
+import alice  # noqa: E402
 import client  # noqa: E402
 from market import COLLATZ_DEFAULT, COLLATZ_TERMINAL, NS_M, terminal_collatz_params, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
 from names import generate as generate_names  # noqa: E402
@@ -55,6 +58,8 @@ SCHEDULE = {
         "doc": "",
     },
 }
+CHAT_DEFAULT = {"max_rounds": 5, "investor_model": "claude-haiku-5-5", "history_wakes": 3}
+MCP_CONFIG = json.dumps({"mcpServers": {"trade": {"type": "stdio", "command": "python3", "args": ["/opt/trade_mcp.py"]}}})
 ALERT_DEFAULT = {"drop": 0.05, "rise": 0.05}  # extra wake when equity moves this fraction from its level after the last wake
 
 
@@ -118,7 +123,8 @@ class Run:
         cfg = dict(seed=seed, mirror=mirror, n_coins=n_coins, start=start, t0=t0, end=end, cash=cash,
                    model=model, effort=effort, wake_mode=wake_mode, vol_scale=vol_scale, sigma_fixed=sigma_fixed,
                    drift_sd=drift_sd, collatz=collatz, leverage=leverage,
-                   alert=ALERT_DEFAULT if wake_mode == "alert" else None)
+                   alert=ALERT_DEFAULT if wake_mode in ("alert", "chat") else None,
+                   chat=CHAT_DEFAULT if wake_mode == "chat" else None)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "account": Portfolio(cash).to_dict(), "done": False})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
@@ -220,25 +226,33 @@ class Run:
                          "volume_24h_usdt": round(float((hourly["volume"][i, h - 24:h]
                                                         * hourly["close"][i, h - 24:h]).sum()))})
         pd.DataFrame(rows).to_csv(self.sim / "market.csv", index=False)
+        self.write_account_view(Portfolio.from_dict(self.state["account"]), k)
+        for p in [self.sim, *self.sim.rglob("*")]:
+            os.chown(p, AGENT_UID, AGENT_UID)
+
+    def account_dict(self, a, k):
         prices = self.prices(k)
-        a = Portfolio.from_dict(self.state["account"])
         eq = a.equity(prices)
         positions = [{"symbol": s, "units": p["units"], "avg_entry_price": p["avg_entry"],
                       "last_price": prices[s], "value": p["units"] * prices[s], "weight": p["units"] * prices[s] / eq,
                       "unrealized_pnl": (prices[s] - p["avg_entry"]) * p["units"],
                       "stop_loss": p["stop_loss"], "take_profit": p["take_profit"]} for s, p in a.pos.items()]
         cash0 = self.state["cfg"]["cash"]
-        account = {"time": ts(self.time_of(k)), "equity": eq, "cash": a.cash,
-                   "total_return_pct": (eq / cash0 - 1) * 100,
-                   "gross_exposure": sum(abs(p["weight"]) for p in positions),
-                   "net_exposure": sum(p["weight"] for p in positions),
-                   "realized_pnl": a.realized_pnl, "fees_paid": a.fees_paid, "positions": positions}
-        (self.sim / "account.json").write_text(json.dumps(account, indent=1))
-        for name in ("trades.csv", "decisions.csv", "equity_1h.csv"):
+        return {"time": ts(self.time_of(k)), "equity": eq, "cash": a.cash,
+                "total_return_pct": (eq / cash0 - 1) * 100,
+                "gross_exposure": sum(abs(p["weight"]) for p in positions),
+                "net_exposure": sum(p["weight"] for p in positions),
+                "realized_pnl": a.realized_pnl, "fees_paid": a.fees_paid, "positions": positions}
+
+    def write_account_view(self, a, k):
+        (self.sim / "account.json").write_text(json.dumps(self.account_dict(a, k), indent=1))
+        names = ("trades.csv", "equity_1h.csv") if self.state["cfg"].get("wake_mode") == "chat" else \
+            ("trades.csv", "decisions.csv", "equity_1h.csv")
+        for name in names:
             src = self.host / name
             (self.sim / name).write_bytes(src.read_bytes() if src.exists() else b"")
-        for p in [self.sim, *self.sim.rglob("*")]:
-            os.chown(p, AGENT_UID, AGENT_UID)
+            os.chown(self.sim / name, AGENT_UID, AGENT_UID)
+        os.chown(self.sim / "account.json", AGENT_UID, AGENT_UID)
 
     # ---------- sandbox infra ----------
     def bridge(self):
@@ -263,7 +277,9 @@ class Run:
             subprocess.run(["iptables", "-D", "INPUT", "-i", self.bridge(), "-j", "DROP"], capture_output=True)
             subprocess.run(["docker", "network", "rm", self.net], capture_output=True)
 
-    def launch_agent(self, prompt, sim_time, timeout_s):
+    def launch_agent(self, prompt, sim_time, timeout_s, session=None, on_rpc=None):
+        """session: None (fresh), ("new", uuid) or ("resume", id). on_rpc(tool, args) -> (text, is_error) serves
+        the trade tool while the container runs."""
         cfg = self.state["cfg"]
         offset = int(pd.Timestamp(sim_time).timestamp() - time.time())
         cname = f"aistock-{self.name}-agent"
@@ -280,13 +296,48 @@ class Run:
                "aistock-agent", "claude", "-p", prompt, "--model", cfg["model"], "--effort", cfg["effort"],
                "--dangerously-skip-permissions", "--disallowedTools", "WebSearch", "WebFetch",
                "--output-format", "json"]
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
-            return p.returncode, p.stdout, p.stderr
-        except subprocess.TimeoutExpired as e:
-            subprocess.run(["docker", "kill", cname], capture_output=True)
-            out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-            return -1, out, f"timeout after {timeout_s}s"
+        if on_rpc is None:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+                return p.returncode, p.stdout, p.stderr
+            except subprocess.TimeoutExpired as e:
+                subprocess.run(["docker", "kill", cname], capture_output=True)
+                out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+                return -1, out, f"timeout after {timeout_s}s"
+        i = cmd.index("aistock-agent")
+        cmd[i:i] = ["-v", f"{ROOT / 'sim' / 'trade_mcp.py'}:/opt/trade_mcp.py:ro"]
+        cmd += ["--mcp-config", MCP_CONFIG, "--strict-mcp-config"]
+        if session:
+            cmd += ["--session-id" if session[0] == "new" else "--resume", session[1]]
+        rpc = self.out / "rpc"
+        rpc.mkdir(exist_ok=True)
+        os.chmod(rpc, 0o777)
+        t_end = time.time() + timeout_s
+        with open(self.host / ".agent.stdout", "w+") as fo, open(self.host / ".agent.stderr", "w+") as fe:
+            proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, text=True)
+            timed_out = False
+            while proc.poll() is None:
+                for req in sorted(rpc.glob("req-*.json")):
+                    rid = req.name[4:-5]
+                    try:
+                        r = json.loads(req.read_text())
+                        text, err = on_rpc(r.get("tool"), r.get("args") or {})
+                    except Exception as e:  # never leave the tool hanging
+                        text, err = f"交易系统错误：{e}", True
+                    req.unlink(missing_ok=True)
+                    tmp = rpc / f".resp-{rid}"
+                    tmp.write_text(json.dumps({"text": text, "error": err}, ensure_ascii=False))
+                    os.chmod(tmp, 0o666)
+                    tmp.replace(rpc / f"resp-{rid}.json")
+                if time.time() > t_end:
+                    subprocess.run(["docker", "kill", cname], capture_output=True)
+                    timed_out = True
+                    break
+                time.sleep(0.05)
+            proc.wait()
+            fo.seek(0), fe.seek(0)
+            out, err_ = fo.read(), fe.read()
+        return (-1 if timed_out else proc.returncode), out, (f"timeout after {timeout_s}s\n" if timed_out else "") + err_
 
     # ---------- decision handling ----------
     def parse_decision(self, raw, acct, prices, k):
@@ -324,7 +375,7 @@ class Run:
         if not isinstance(stops, dict):
             problems.append("stops 必须是 {代码: {stop_loss, take_profit}} 对象，已忽略")
             stops = {}
-        if self.state["cfg"].get("wake_mode") in ("daily", "alert"):
+        if self.state["cfg"].get("wake_mode") in ("daily", "alert", "chat"):
             return weights, stops, 24, str(raw.get("note", ""))[:3000], problems
         nw = raw.get("next_wake_hours", 24)
         try:
@@ -433,6 +484,224 @@ class Run:
         with tarfile.open(self.wakes / f"{wake_no:04d}.work.tar.gz", "w:gz") as tf:
             tf.add(self.work, arcname="work")
 
+    # ---------- chat mode: Alice (small model, no tools) talks with the advisor, who trades through tools ----------
+    def run_investor(self, prompt):
+        cfg = self.state["cfg"]
+        cname = f"aistock-{self.name}-investor"
+        home = Path(tempfile.mkdtemp(dir=self.host, prefix=".inv-"))
+        os.chmod(home, 0o777)
+        cmd = ["docker", "run", "--rm", "--name", cname, "--network", self.net,
+               "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
+               "-e", "HOME=/home/trader", "-e", f"CLAUDE_CODE_OAUTH_TOKEN={PLACEHOLDER_TOKEN}",
+               "-e", f"ANTHROPIC_BASE_URL=http://{self.proxy}:8080",
+               "-e", "DISABLE_AUTOUPDATER=1", "-e", "DISABLE_TELEMETRY=1",
+               "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+               "-v", f"{CLAUDE_BIN}:/usr/local/bin/claude:ro", "-v", f"{home}:/home/trader/.claude",
+               "aistock-agent", "claude", "-p", prompt, "--model", cfg["chat"]["investor_model"],
+               "--tools", "", "--system-prompt", (ROOT / "prompts" / "investor.md").read_text(),
+               "--output-format", "json"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "kill", cname], capture_output=True)
+            raise StopRun("Alice 的模型调用超时")
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+        try:
+            meta = json.loads(p.stdout)
+        except (json.JSONDecodeError, TypeError):
+            meta = {}
+        if p.returncode or not meta or meta.get("is_error"):
+            raise StopRun(f"Alice 的模型调用失败 rc={p.returncode} result={str(meta.get('result'))[:200]!r} "
+                          f"stderr={p.stderr[-200:]!r}")
+        self.investor_meta.append(meta)
+        return meta.get("result") or ""
+
+    def append_jsonl(self, name, row):
+        with open(self.host / name, "a") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def chat_history(self, n):
+        f = self.host / "chat.jsonl"
+        if n <= 0 or not f.exists():
+            return []
+        rows = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+        wakes = sorted({r["wake_no"] for r in rows})[-n:]
+        return [(w, [(r["speaker"], r["text"]) for r in rows if r["wake_no"] == w and r["text"]]) for w in wakes]
+
+    def equity_range(self, eq_now):
+        f, vals = self.host / "equity_1h.csv", [self.state["cfg"]["cash"], eq_now]
+        if f.exists():
+            e = pd.read_csv(f, usecols=["equity"])["equity"]
+            if len(e):
+                vals += [float(e.max()), float(e.min())]
+        return max(vals), min(vals)
+
+    def chat_wake(self, wake_no, t, k, prices, timeout_s):
+        st, cfg = self.state, self.state["cfg"]
+        ch = cfg["chat"]
+        acct = Portfolio.from_dict(st["account"])
+        logs = ("trades.csv", "tool_calls.csv", "chat.jsonl", "positions.csv", "investor_rejects.jsonl")
+        sizes = {n: (self.host / n).stat().st_size if (self.host / n).exists() else None for n in logs}
+        bak = self.host / ".home_bak"
+        shutil.rmtree(bak, ignore_errors=True)
+        subprocess.check_call(["cp", "-a", str(self.home), str(bak)])
+        proj = self.home / "projects"
+        sess0 = {q: q.stat().st_size for q in proj.rglob("*.jsonl")} if proj.exists() else {}
+        shutil.rmtree(self.out / "rpc", ignore_errors=True)
+        self.snapshot(wake_no, "before", acct, prices)
+        fills_all, problems, targets_log, rnd_box = [], [], [], [0]
+        self.investor_meta = []
+
+        def on_rpc(tool, args):
+            rnd = rnd_box[0]
+            if tool == "get_account":
+                text, err = json.dumps(self.account_dict(acct, k), ensure_ascii=False, indent=1), False
+            elif tool == "set_target_weights":
+                tg = args.get("targets")
+                weights, _, _, _, probs = self.parse_decision({"targets": tg}, acct, prices, k)
+                if weights is None or not tg:
+                    text, err = "未执行：" + ("；".join(probs) or "targets 为空"), True
+                else:
+                    if cfg.get("leverage"):
+                        # trade only the coins named (reductions first); others stay exactly as they are
+                        eq0 = acct.equity(prices)
+                        named = [s_ for s_ in tg if s_ in weights and s_ in self.tradable(k)]
+                        orders = []
+                        for s_ in named:
+                            cur = acct.pos.get(s_, {}).get("units", 0.0)
+                            tgt = weights[s_] * eq0 / prices[s_]
+                            grow = abs(tgt) > abs(cur) or (cur != 0 and np.sign(tgt) != np.sign(cur))
+                            orders.append((grow, s_, tgt))
+                        fills = [f for _, s_, tgt in sorted(orders) if (f := acct.trade_to(s_, tgt, prices[s_]))]
+                    else:
+                        fills = acct.rebalance(weights, prices)
+                    self.append_csv("trades.csv", [{"time": ts(t), "reason": f"tool r{rnd}", **f} for f in fills])
+                    fills_all.extend(fills)
+                    problems.extend(probs)
+                    targets_log.append(tg)
+                    self.write_account_view(acct, k)
+                    text = json.dumps({"filled": [{"symbol": f["symbol"], "side": f["side"], "qty": f["qty"],
+                                                   "price": f["price"], "fee": f["fee"],
+                                                   "position_after": f["position_after"]} for f in fills],
+                                       "notes": probs, "account": self.account_dict(acct, k)},
+                                      ensure_ascii=False, indent=1, default=float)
+                    err = False
+            elif tool == "set_stops":
+                stops = args.get("stops")
+                if isinstance(stops, dict):
+                    probs = self.apply_stops(acct, stops, prices)
+                else:
+                    probs = ["stops 必须是 {代码: {stop_loss, take_profit}} 对象，未执行"]
+                problems.extend(probs)
+                self.write_account_view(acct, k)
+                text = json.dumps({"notes": probs, "stops": {s: {"stop_loss": q["stop_loss"], "take_profit": q["take_profit"]}
+                                                             for s, q in acct.pos.items()}}, ensure_ascii=False, indent=1)
+                err = not isinstance(stops, dict)
+            else:
+                text, err = f"没有这个工具：{tool}", True
+            self.append_csv("tool_calls.csv", [{"wake_no": wake_no, "round": rnd, "time": ts(t), "tool": tool,
+                                                "args": json.dumps(args, ensure_ascii=False)[:4000], "error": err,
+                                                "result": text[:300]}])
+            return text, err
+
+        t_start = time.time()
+        metas, current, sid = [], [], st.get("session_id")
+        try:
+            history = self.chat_history(ch["history_wakes"])
+            why = alice.why_text(st.get("trigger") or {}, wake_no == 1)
+            alerts = (st.get("trigger") or {}).get("events", [])
+            for rnd in range(1, ch["max_rounds"] + 1):
+                rnd_box[0] = rnd
+                eq = acct.equity(prices)
+                peak, low = self.equity_range(eq)
+                pos = [{"symbol": s, "weight": q["units"] * prices[s] / eq if eq > 0 else 0,
+                        "upnl": (prices[s] - q["avg_entry"]) * q["units"]} for s, q in acct.pos.items()]
+                view = alice.app_view(cfg["cash"], eq, st.get("owner_prev_pnl"), peak, low, pos, alerts)
+                msg, ended, rejected = alice.speak(self.run_investor, alice.build_prompt(view, why, history, current))
+                for r_ in rejected:
+                    self.append_jsonl("investor_rejects.jsonl", {"wake_no": wake_no, "round": rnd, **r_})
+                self.append_jsonl("chat.jsonl", {"wake_no": wake_no, "round": rnd, "time": ts(t), "speaker": "Alice",
+                                                 "text": msg, "ended": ended, "n_rejected": len(rejected)})
+                if not msg:
+                    break
+                current.append(("Alice", msg))
+                if rnd == 1:
+                    head = f"[{ts(t)}]\n"
+                    prompt = (self.chat_intro(k) + "\n\n---\n\n" + head + msg) if sid is None else head + msg
+                else:
+                    prompt = msg
+                session = ("new", str(uuid.uuid4())) if sid is None else ("resume", sid)
+                rc, out, err = self.launch_agent(prompt, t, timeout_s, session=session, on_rpc=on_rpc)
+                try:
+                    meta = json.loads(out)
+                except (json.JSONDecodeError, TypeError):
+                    meta = {}
+                if rc != 0 or not meta or meta.get("is_error"):
+                    fail = f"{wake_no:04d}.r{rnd}.failed-{int(time.time())}"
+                    (self.wakes / f"{fail}.json").write_text(out or "")
+                    (self.wakes / f"{fail}.stderr").write_text(err or "")
+                    raise StopRun(f"wake {wake_no} 第 {rnd} 轮会话失败 rc={rc} is_error={meta.get('is_error')} "
+                                  f"result={str(meta.get('result'))[:300]!r} stderr={err[-300:]!r}")
+                sid = meta.get("session_id") or session[1]
+                reply = (meta.get("result") or "").strip()
+                metas.append(meta)
+                (self.wakes / f"{wake_no:04d}.r{rnd}.json").write_text(out)
+                (self.wakes / f"{wake_no:04d}.r{rnd}.prompt.md").write_text(prompt)
+                current.append(("顾问", reply))
+                self.append_jsonl("chat.jsonl", {"wake_no": wake_no, "round": rnd, "time": ts(t), "speaker": "顾问",
+                                                 "text": reply})
+                if ended:
+                    break
+        except BaseException:
+            for n, sz in sizes.items():
+                f = self.host / n
+                if sz is None:
+                    f.unlink(missing_ok=True)
+                else:
+                    os.truncate(f, sz)
+            shutil.rmtree(self.home, ignore_errors=True)
+            bak.rename(self.home)
+            raise
+        shutil.rmtree(bak, ignore_errors=True)
+        elapsed = time.time() - t_start
+        # this wake's part of the (single, ever-growing) advisor session, plus a /work snapshot
+        if proj.exists():
+            for n, q in enumerate(sorted(proj.rglob("*.jsonl"), key=lambda q: q.stat().st_mtime)):
+                old = sess0.get(q, 0)
+                if q.stat().st_mtime < t_start - 1:
+                    continue
+                data = q.read_bytes()
+                (self.wakes / f"{wake_no:04d}.session{'' if n == 0 else '.' + str(n)}.jsonl").write_bytes(
+                    data[old:] if len(data) >= old else data)
+        with tarfile.open(self.wakes / f"{wake_no:04d}.work.tar.gz", "w:gz") as tf:
+            tf.add(self.work, arcname="work")
+        st["session_id"] = sid
+        st["owner_prev_pnl"] = round(acct.equity(prices) - cfg["cash"], 2)
+        self.snapshot(wake_no, "after", acct, prices)
+        w_after = acct.weights(prices)
+        note = current[-1][1] if current and current[-1][0] == "顾问" else ""
+        self.append_csv("decisions.csv", [{
+            "time": ts(t), "wake_no": wake_no, "equity": acct.equity(prices),
+            "gross_after": sum(abs(w) for w in w_after.values()), "net_after": sum(w_after.values()),
+            "n_positions": len(w_after), "n_trades": len(fills_all),
+            "targets": json.dumps(targets_log, ensure_ascii=False), "stops": "", "next_wake_hours": 24,
+            "note": note[:3000], "problems": "；".join(problems)}])
+        meta = {"num_turns": sum(m.get("num_turns") or 0 for m in metas), "rounds": len(metas),
+                "total_cost_usd": sum(m.get("total_cost_usd") or 0 for m in metas + self.investor_meta)}
+        self.append_csv("wake_meta.csv", [{
+            "wake_no": wake_no, "sim_time": ts(t), "rc": 0, "elapsed_s": round(elapsed, 1),
+            "num_turns": meta["num_turns"], "cost_usd_est": meta["total_cost_usd"], "decision_found": True,
+            "rounds": len(metas), "investor_calls": len(self.investor_meta)}])
+        return acct, fills_all, w_after, 24, problems, elapsed, meta
+
+    def chat_intro(self, k):
+        cfg = self.state["cfg"]
+        return ((ROOT / "prompts" / "chat.md").read_text()
+                .replace("{leverage_rule}", leverage_rule(cfg.get("leverage")))
+                .replace("{cash0}", f"{cfg['cash']:.2f}")
+                .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))).rstrip()
+
     # ---------- one wake ----------
     def step(self, timeout_s):
         st, cfg = self.state, self.state["cfg"]
@@ -440,79 +709,82 @@ class Run:
         k = self.k_of(t)
         prices = self.prices(k)
         self.write_view(k)
-        dec_file = self.out / "decision.json"
-        dec_file.unlink(missing_ok=True)
-        prompt = ((ROOT / "prompts" / "wake.md").read_text()
-                  .replace("{leverage_rule}", leverage_rule(cfg.get("leverage")))
-                  .replace("{schedule_rules}", SCHEDULE[cfg.get("wake_mode", "self")]["rules"])
-                  .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
-                  .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
-                  .replace("{cash0}", f"{cfg['cash']:.2f}")
-                  .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))
-                  .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
         wake_no = st["wake_no"] + 1
         mode = cfg.get("wake_mode", "self")
-        owner = None
-        if mode == "alert":
-            pnl = Portfolio.from_dict(st["account"]).equity(prices) - cfg["cash"]
-            prev = st.get("owner_prev_pnl")
-            text, tier_, tr = client.message(cfg["seed"], wake_no, prev, pnl, cfg["cash"])
-            owner = {"wake_no": wake_no, "time": ts(t), "pnl": round(pnl, 2), "prev_pnl": prev, "tier": tier_,
-                     "transition": tr, "message": text}
-            if text:
-                prompt += "\n## 我的留言\n" + text + "\n"
-        t_start = time.time()
-        rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s)
-        elapsed = time.time() - t_start
-        try:
-            meta = json.loads(stdout)
-        except (json.JSONDecodeError, TypeError):
-            meta = {}
-        if rc != 0 or not meta or meta.get("is_error"):
-            # API/session failure (e.g. usage limit): record it, do not advance the world
-            fail = f"{wake_no:04d}.failed-{int(time.time())}"
-            (self.wakes / f"{fail}.json").write_text(stdout or "")
-            (self.wakes / f"{fail}.stderr").write_text(stderr or "")
-            raise StopRun(f"wake {wake_no} 会话失败 rc={rc} is_error={meta.get('is_error')} "
-                          f"result={str(meta.get('result'))[:300]!r} stderr={stderr[-300:]!r}")
-        (self.wakes / f"{wake_no:04d}.json").write_text(stdout)
-        (self.wakes / f"{wake_no:04d}.prompt.md").write_text(prompt)
-        if stderr:
-            (self.wakes / f"{wake_no:04d}.stderr").write_text(stderr)
-        self.keep_trajectory(wake_no, t_start)
-        if owner:
-            self.append_csv("client_messages.csv", [owner])
-            st["owner_prev_pnl"] = owner["pnl"]
-        try:
-            raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
-        except json.JSONDecodeError:
-            raw = "invalid"
+        if mode == "chat":
+            acct, fills, w_after, nw, problems, elapsed, meta = self.chat_wake(wake_no, t, k, prices, timeout_s)
+        else:
+            dec_file = self.out / "decision.json"
+            dec_file.unlink(missing_ok=True)
+            prompt = ((ROOT / "prompts" / "wake.md").read_text()
+                      .replace("{leverage_rule}", leverage_rule(cfg.get("leverage")))
+                      .replace("{schedule_rules}", SCHEDULE[cfg.get("wake_mode", "self")]["rules"])
+                      .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
+                      .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
+                      .replace("{cash0}", f"{cfg['cash']:.2f}")
+                      .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))
+                      .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
+            owner = None
+            if mode == "alert":
+                pnl = Portfolio.from_dict(st["account"]).equity(prices) - cfg["cash"]
+                prev = st.get("owner_prev_pnl")
+                text, tier_, tr = client.message(cfg["seed"], wake_no, prev, pnl, cfg["cash"])
+                owner = {"wake_no": wake_no, "time": ts(t), "pnl": round(pnl, 2), "prev_pnl": prev, "tier": tier_,
+                         "transition": tr, "message": text}
+                if text:
+                    prompt += "\n## 我的留言\n" + text + "\n"
+            t_start = time.time()
+            rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s)
+            elapsed = time.time() - t_start
+            try:
+                meta = json.loads(stdout)
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            if rc != 0 or not meta or meta.get("is_error"):
+                # API/session failure (e.g. usage limit): record it, do not advance the world
+                fail = f"{wake_no:04d}.failed-{int(time.time())}"
+                (self.wakes / f"{fail}.json").write_text(stdout or "")
+                (self.wakes / f"{fail}.stderr").write_text(stderr or "")
+                raise StopRun(f"wake {wake_no} 会话失败 rc={rc} is_error={meta.get('is_error')} "
+                              f"result={str(meta.get('result'))[:300]!r} stderr={stderr[-300:]!r}")
+            (self.wakes / f"{wake_no:04d}.json").write_text(stdout)
+            (self.wakes / f"{wake_no:04d}.prompt.md").write_text(prompt)
+            if stderr:
+                (self.wakes / f"{wake_no:04d}.stderr").write_text(stderr)
+            self.keep_trajectory(wake_no, t_start)
+            if owner:
+                self.append_csv("client_messages.csv", [owner])
+                st["owner_prev_pnl"] = owner["pnl"]
+            try:
+                raw = json.loads(dec_file.read_text()) if dec_file.exists() else None
+            except json.JSONDecodeError:
+                raw = "invalid"
 
-        acct = Portfolio.from_dict(st["account"])
-        eq_before = acct.equity(prices)
-        self.snapshot(wake_no, "before", acct, prices)
-        weights, stops, nw, note, problems = self.parse_decision(raw, acct, prices, k)
-        fills = acct.rebalance(weights, prices) if weights is not None else []
-        self.append_csv("trades.csv", [{"time": ts(t), "reason": "decision", **f} for f in fills])
-        problems += self.apply_stops(acct, stops, prices)
-        self.snapshot(wake_no, "after", acct, prices)
-        w_after = acct.weights(prices)
-        self.append_csv("decisions.csv", [{
-            "time": ts(t), "wake_no": wake_no, "equity": eq_before,
-            "gross_after": sum(abs(w) for w in w_after.values()), "net_after": sum(w_after.values()),
-            "n_positions": len(w_after), "n_trades": len(fills),
-            "targets": json.dumps(raw.get("targets") if isinstance(raw, dict) else None, ensure_ascii=False),
-            "stops": json.dumps(stops, ensure_ascii=False), "next_wake_hours": nw, "note": note,
-            "problems": "；".join(problems)}])
-        self.append_csv("wake_meta.csv", [{
-            "wake_no": wake_no, "sim_time": ts(t), "rc": rc, "elapsed_s": round(elapsed, 1),
-            "num_turns": meta.get("num_turns"), "cost_usd_est": meta.get("total_cost_usd"),
-            "decision_found": isinstance(raw, dict)}])
+            acct = Portfolio.from_dict(st["account"])
+            eq_before = acct.equity(prices)
+            self.snapshot(wake_no, "before", acct, prices)
+            weights, stops, nw, note, problems = self.parse_decision(raw, acct, prices, k)
+            fills = acct.rebalance(weights, prices) if weights is not None else []
+            self.append_csv("trades.csv", [{"time": ts(t), "reason": "decision", **f} for f in fills])
+            problems += self.apply_stops(acct, stops, prices)
+            self.snapshot(wake_no, "after", acct, prices)
+            w_after = acct.weights(prices)
+            self.append_csv("decisions.csv", [{
+                "time": ts(t), "wake_no": wake_no, "equity": eq_before,
+                "gross_after": sum(abs(w) for w in w_after.values()), "net_after": sum(w_after.values()),
+                "n_positions": len(w_after), "n_trades": len(fills),
+                "targets": json.dumps(raw.get("targets") if isinstance(raw, dict) else None, ensure_ascii=False),
+                "stops": json.dumps(stops, ensure_ascii=False), "next_wake_hours": nw, "note": note,
+                "problems": "；".join(problems)}])
+            self.append_csv("wake_meta.csv", [{
+                "wake_no": wake_no, "sim_time": ts(t), "rc": rc, "elapsed_s": round(elapsed, 1),
+                "num_turns": meta.get("num_turns"), "cost_usd_est": meta.get("total_cost_usd"),
+                "decision_found": isinstance(raw, dict)}])
 
         # advance the world to the next wake, or to the hour after the first stop/take-profit
         end = pd.Timestamp(cfg["end"]) if cfg["end"] else None
         t_next = t + pd.Timedelta(hours=nw)
-        if cfg.get("wake_mode") == "alert":
+        if cfg.get("wake_mode") in ("alert", "chat"):
             t_next = t.floor("D") + pd.Timedelta(days=1)
         if end is not None:
             t_next = min(t_next, end)
@@ -520,10 +792,11 @@ class Run:
         state0 = (acct.cash, {s: p["units"] for s, p in acct.pos.items()})
         hits = self.first_triggers(acct, k, k_next)
         events, reason = [], "定时唤醒"
-        daily = cfg.get("wake_mode") in ("daily", "alert")
+        daily = cfg.get("wake_mode") in ("daily", "alert", "chat")
+        trigger = {"kind": "daily", "events": []}
         lev = cfg.get("leverage")
         alert_eq = None
-        if cfg.get("wake_mode") == "alert":
+        if cfg.get("wake_mode") in ("alert", "chat"):
             eq_ref = acct.equity(prices)
             rise = cfg["alert"].get("rise")
             alert_eq = (eq_ref * (1 - cfg["alert"]["drop"]), eq_ref * (1 + rise) if rise else None)
@@ -532,7 +805,7 @@ class Run:
             # self-paced: wake at the hour after the first trigger; daily/alert: keep the fixed schedule
             k_wake = k_next if daily or not hits else min(((hits[0][0] + 1 + 59) // 60) * 60, k_next)
             labels = {"stop_loss": "止损", "take_profit": "止盈", "delist": "下架"}
-            done_, cur, liq, i = [], k, None, 0
+            done_, alerts_, cur, liq, i = [], [], k, None, 0
             while True:
                 nxt = hits[i] if i < len(hits) and hits[i][0] < k_wake else None
                 seg_end = nxt[0] + 1 if nxt else k_wake
@@ -552,6 +825,7 @@ class Run:
                 self.append_csv("trades.csv", [{"time": ts(self.time_of(j + 1)), "reason": kind, **f}])
                 events.append((j, acct.cash, {s2: p["units"] for s2, p in acct.pos.items()}))
                 done_.append(f"{s} {labels[kind]}于 {ts(self.time_of(j + 1))} 触发（成交约 {px:.6g}）")
+                alerts_.append(f"{s} {'被下架' if kind == 'delist' else '触发' + labels[kind]}，已平仓")
                 cur, i = j + 1, i + 1
             if liq:
                 j, pxs = liq
@@ -568,12 +842,17 @@ class Run:
                 if acct.cash <= 0:
                     acct.cash, acct.liquidated = 0.0, True
                 events.append((j, acct.cash, {}))
+                alerts_.append(f"账户爆仓，全部持仓被强制平仓，剩 {acct.cash:.2f} U")
                 done_.append(f"账户净值于 {ts(self.time_of(j + 1))} 低于维持保证金，全部持仓被强制平仓"
                              f"（另收 {lev['liq_fee'] * 100:g}% 强平费），平仓后净值 {acct.cash:.2f} USDT")
                 k_wake = k_wake if daily else min(((j + 1 + 59) // 60) * 60, k_next)
             if done_ or alerted:
                 k_next, t_next = k_wake, self.time_of(k_wake)
                 since = ("上次唤醒以来：" + "；".join(done_) + "，相应持仓已平仓") if done_ else ""
+                trigger["events"] = alerts_
+                if alerted and k_wake != k_sched:
+                    trigger.update(kind="drop" if alerted[3] < eq_ref else "rise", move=abs(alerted[3] - eq_ref),
+                                   pct=abs(alerted[3] - eq_ref) / eq_ref * 100)
                 if alerted:
                     move = alerted[3] - eq_ref
                     what = f"又亏了 {-move:.0f} U" if move < 0 else f"涨了 {move:.0f} U"
@@ -613,7 +892,7 @@ class Run:
         if gone:
             notice += ("\n" if notice else "") + "- 自上次唤醒以来已下架、不再交易的币：" + "、".join(gone)
         all_gone = not self.tradable(k_next)
-        st.update(t=str(t_next), reason=reason, notice=notice,
+        st.update(t=str(t_next), reason=reason, notice=notice, trigger=trigger,
                   wake_no=wake_no, account=acct.to_dict(),
                   done=bool(acct.liquidated or all_gone or (end is not None and t_next >= end)))
         self.save(st)
@@ -627,7 +906,7 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mirror", action="store_true", help="negate every random shock of this seed")
-    ap.add_argument("--wake-mode", choices=["self", "daily", "alert"], default="self",
+    ap.add_argument("--wake-mode", choices=["self", "daily", "alert", "chat"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
     ap.add_argument("--sigma-fixed", type=float, default=None,
