@@ -148,11 +148,25 @@ def generate_chunk(seed, c, params, start_close, mirror=False):
     return closes, hourly, last
 
 
+def reflect_chunk(closes, hourly, last, s0):
+    """price' = s0^2 / price for every price; high/low swap; USDT turnover (volume * close) kept."""
+    k = (s0 ** 2)[:, None]
+    usdt = hourly["volume"] * hourly["close"]
+    out = {"open": k / hourly["open"], "close": k / hourly["close"],
+           "high": k / hourly["low"], "low": k / hourly["high"]}
+    out["volume"] = usdt / out["close"]
+    return (k / closes.astype(np.float64)).astype(np.float32), out, s0 ** 2 / last
+
+
 class MarketStore:
     """host/minute/cNNNNN.npy (prunable), host/hourly/cNNNNN.npz (kept forever, small)."""
 
-    def __init__(self, host, seed, params, t0_ns, mirror):
+    def __init__(self, host, seed, params, t0_ns, mirror, reflect=False):
+        """reflect=True: the exact chart mirror of the (seed, mirror) market. Every log price is reflected about the
+        coin's market-start price s0, i.e. price' = s0**2 / price (always positive); high and low swap, USDT turnover
+        is unchanged. A rally in the original becomes an equally steep fall and vice versa."""
         self.host, self.seed, self.params, self.t0_ns, self.mirror = Path(host), seed, params, t0_ns, mirror
+        self.reflect = bool(reflect)
         (self.host / "minute").mkdir(exist_ok=True)
         (self.host / "hourly").mkdir(exist_ok=True)
         self.n = len(params["sigma"])
@@ -172,8 +186,13 @@ class MarketStore:
         return c
 
     def _generate(self, c, write_hourly):
-        start = np.asarray(self.params["s0"]) if c == 0 else np.load(self._hpath(c - 1))["last_close"]
+        s0 = np.asarray(self.params["s0"], dtype=float)
+        start = s0 if c == 0 else np.load(self._hpath(c - 1))["last_close"]
+        if self.reflect and c > 0:
+            start = s0 ** 2 / start  # files hold reflected prices; the generator continues the original path
         closes, hourly, last = generate_chunk(self.seed, c, self.params, start, self.mirror)
+        if self.reflect:
+            closes, hourly, last = reflect_chunk(closes, hourly, last, s0)
         np.save(self._mpath(c), closes)
         if write_hourly:
             np.savez(self._hpath(c), last_close=last, **hourly)

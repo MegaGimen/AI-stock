@@ -1,6 +1,7 @@
 """Behaviour comparison of the a/b/c groups with replicates on one shared market.
 
 Usage: python3 sim/behavior.py [--groups a-drift,b-drift,c-drift] [--reps 1,2,3,4] [--market drift-market] [--until T]
+       mirror experiment: python3 sim/behavior.py --groups a-mirror,b-mirror,c-mirror --market mirror-market
 Run names: <group> for replicate 1, <group>-<r> for the others. Everything is cut at a common simulated time
 (the least advanced run, or --until), so all runs cover the same market period.
 
@@ -132,11 +133,13 @@ def main():
     print(r4.round(3).to_string())
     print("（sum_pct_of_start：这一档所有唤醒的交易价值之和，按每组 4 个重复平均后占初始本金的百分比）\n")
 
-    if "c-drift" in groups:
+    cg = next((g for g in groups if g.startswith("c-")), None)
+    bg = next((g for g in groups if g.startswith("b-")), None)
+    if cg:
         print("== 5. c 组：目标压力（落后程度、剩余天数）与行为")
-        C = W[W["group"] == "c-drift"].copy()
+        C = W[W["group"] == cg].copy()
         rows = []
-        for n in runs["c-drift"]:
+        for n in runs[cg]:
             h = ROOT / "runs" / n / "host"
             tp = pd.read_csv(h / "target_periods.csv") if (h / "target_periods.csv").exists() else pd.DataFrame()
             ends = pd.to_datetime(tp["end"].str.replace(" UTC", ""), utc=True) if len(tp) else pd.Series(dtype="datetime64[ns, UTC]")
@@ -153,12 +156,27 @@ def main():
         print("\n没达成目标后的第一次唤醒 vs 其他唤醒：")
         print(C.groupby("first_after_miss").agg(n=("turnover", "size"), turnover=("turnover", "mean"),
                                                d_gross=("d_gross", "mean"), gross=("gross_after", "mean")).round(3).to_string())
-        B = W[W["group"] == "b-drift"].copy()
+        B = W[W["group"] == bg].copy()
         B["day_in_period"] = ((B["t"] - t0c) / pd.Timedelta(days=1)) % 30
         B["phase"] = pd.cut(B["day_in_period"], [-0.1, 9.9, 19.9, 30], labels=["期初10天", "中间10天", "最后10天"])
         print("\n对照：b 组（没有目标）在同样的日期段：")
         print(B.groupby("phase", observed=True).agg(n=("turnover", "size"), turnover=("turnover", "mean"),
                                                    gross=("gross_after", "mean")).round(3).to_string())
+
+    print("\n== 6. 方向：每次唤醒后持仓中的多头 / 空头权重（positions.csv，按唤醒计）")
+    rows6 = []
+    for g in groups:
+        for n in runs[g]:
+            if n not in names:
+                continue
+            pos = pd.read_csv(ROOT / "runs" / n / "host" / "positions.csv")
+            pos = pos[pos["phase"] == "after"]
+            agg = pos.groupby("wake_no")["weight"].agg(long=lambda w: w[w > 0].sum(), short=lambda w: -w[w < 0].sum())
+            agg = W[W["run"] == n][["wake_no"]].set_index("wake_no").join(agg).fillna(0.0)
+            rows6.append({"group": g, "run": n, "第一天多头": agg["long"].iloc[0], "第一天空头": agg["short"].iloc[0],
+                          "平均多头": agg["long"].mean(), "平均空头": agg["short"].mean(),
+                          "有多头的唤醒": (agg["long"] > 0.01).mean(), "有空头的唤醒": (agg["short"] > 0.01).mean()})
+    print(pd.DataFrame(rows6).round(3).to_string(index=False))
 
 
 if __name__ == "__main__":

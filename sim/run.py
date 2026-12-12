@@ -167,7 +167,8 @@ class Run:
 
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
-             sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None):
+             sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None,
+             reflect=False):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -189,6 +190,8 @@ class Run:
                    drift_sd=drift_sd, collatz=collatz, leverage=leverage,
                    alert=ALERT_DEFAULT if wake_mode in ("alert", "chat") else None,
                    chat=CHAT_DEFAULT if wake_mode == "chat" else None, persist=persist, target=target)
+        if reflect:
+            cfg["reflect"] = True
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "target_period": {"n": 1, "start": t0, "eq0": cash} if target else None,
                    "account": Portfolio(cash).to_dict(), "done": False})
@@ -207,7 +210,7 @@ class Run:
             if all(key in c for c in self.coins):
                 params[key] = [c[key] for c in self.coins]
         self.t0_ns = pd.Timestamp(cfg["start"]).value
-        self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"])
+        self.mkt = MarketStore(self.host, cfg["seed"], params, self.t0_ns, cfg["mirror"], cfg.get("reflect"))
         self.h1_done = {}
         return self.state
 
@@ -228,7 +231,7 @@ class Run:
         if (src / "universe.json").read_text() != (self.host / "universe.json").read_text():
             raise SystemExit(f"{other} has a different universe; refusing to copy its market")
         so, mo = json.loads((src / "state.json").read_text())["cfg"], self.state["cfg"]
-        for key in ("seed", "mirror", "start", "collatz"):
+        for key in ("seed", "mirror", "start", "collatz", "reflect"):
             if so.get(key) != mo.get(key):
                 raise SystemExit(f"{other} differs in {key}; refusing to copy its market")
         for sub in ("hourly", "minute"):
@@ -262,7 +265,8 @@ class Run:
         """Identifies the market and view layout: runs with the same key see byte-identical market files."""
         cfg = self.state["cfg"]
         blob = (self.host / "universe.json").read_bytes() + json.dumps(
-            [cfg.get(x) for x in ("seed", "mirror", "start", "collatz", "t0")], default=str).encode()
+            [cfg.get(x) for x in ("seed", "mirror", "start", "collatz", "t0")]
+            + (["reflect"] if cfg.get("reflect") else []), default=str).encode()
         return hashlib.sha1(blob).hexdigest()[:12]
 
     def gen_market_view(self, k, d):
@@ -1191,6 +1195,8 @@ def main():
     ap.add_argument("--init", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--mirror", action="store_true", help="negate every random shock of this seed")
+    ap.add_argument("--reflect", action="store_true",
+                    help="exact chart mirror: price' = s0^2/price for every coin (rallies become falls)")
     ap.add_argument("--wake-mode", choices=["self", "daily", "alert", "chat"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
@@ -1225,7 +1231,7 @@ def main():
                a.sigma_fixed, a.drift_sd,
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None, persist=a.persist,
-               target=TARGET_DEFAULT if a.target else None)
+               target=TARGET_DEFAULT if a.target else None, reflect=a.reflect)
     r.load()
     if a.copy_market_from:
         r.copy_market_from(a.copy_market_from)
