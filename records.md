@@ -247,6 +247,7 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
 - 判读：若偏差只来自"能看到的历史"，镜像里应在第一天做空（对称于 E7 第一天做多）、随后上涨中被打脸，再转为观望；若存在做多偏好，则会在开局暴跌后观望而不做空、对空头止损/轧空更敏感，并在之后的上涨里做多。
 - 启动（tmux）：`python3 sim/queue.py a-mirror b-mirror c-mirror a-mirror-2 b-mirror-2 c-mirror-2 a-mirror-3 b-mirror-3 c-mirror-3 a-mirror-4 b-mirror-4 c-mirror-4 --slots 4 --end '2027-06-14 00:00' --disk-budget-gb 25 >> runs/queue.console.log 2>&1`
 - 分析：`python3 sim/behavior.py --groups a-mirror,b-mirror,c-mirror --market mirror-market`（第 6 节为多头/空头方向），与 `python3 sim/behavior.py --until "2027-06-14 00:00"`（E7）对照。
+- 2026-12-13 03:08 CST 启动。**第一天（初步，只是第一次唤醒）**：E7 第一天 12 个 run 中 11 个纯做多、1 个多空（平均净敞口 +1.02）；E8 第一天 3 个纯做空（a-mirror 0.5、b-mirror-4 0.8、c-mirror-3 0.72）、3 个纯做多（a-mirror-2、b-mirror、b-mirror-2，在 7 天 −16% 的市场里挑少数仍在上涨的币或"回调买入"）、6 个多空组合，平均净敞口 −0.02。即历史转为熊市后它们确实会做空（第 1 条有作用），但反应远不对称：没有出现"11 个纯做空"。做空时普遍附加"RSI 未超卖"条件（对应第 2 条）。
 
 ## 数据位置与复现
 
