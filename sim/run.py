@@ -141,11 +141,16 @@ def fnum(x):
 
 
 def dir_bytes(p):
+    """Bytes used under p, hard links counted once. Files and folders can vanish while other runs are working
+    (cache snapshots being renamed or evicted); those are skipped instead of failing."""
     seen, total = set(), 0
-    for f in Path(p).rglob("*"):
-        if f.is_file():
-            st_ = f.stat()
-            if (st_.st_dev, st_.st_ino) not in seen:  # hard-linked market chunks count once
+    for root, _dirs, files in os.walk(p):  # os.walk ignores folders that disappear
+        for name in files:
+            try:
+                st_ = os.lstat(os.path.join(root, name))
+            except FileNotFoundError:
+                continue
+            if (st_.st_dev, st_.st_ino) not in seen:
                 seen.add((st_.st_dev, st_.st_ino))
                 total += st_.st_size
     return total

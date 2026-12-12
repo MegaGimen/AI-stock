@@ -68,6 +68,14 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     signal.signal(signal.SIGHUP, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
+    usage = {"t": 0.0, "gb": 0.0}
+
+    def runs_gb():  # scanning runs/ is slow; once every 5 minutes is enough for a budget check
+        with cond:
+            if time.time() - usage["t"] > 300:
+                usage["gb"], usage["t"] = dir_bytes(ROOT / "runs") / 1e9, time.time()
+            return usage["gb"]
+
     def pick():
         if stopping.is_set():
             return None
@@ -87,7 +95,7 @@ def main():
                 active.add(name)
             r = runs[name]
             try:
-                used = dir_bytes(ROOT / "runs") / 1e9
+                used = runs_gb()
                 if used > a.disk_budget_gb:
                     raise StopRun(f"runs/ 已用 {used:.2f} GB，超过预算 {a.disk_budget_gb} GB")
                 if shutil.disk_usage(ROOT).free < 3e9:
