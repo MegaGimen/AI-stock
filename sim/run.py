@@ -425,7 +425,27 @@ class Run:
         nid = subprocess.check_output(["docker", "network", "inspect", self.net, "-f", "{{.Id}}"], text=True)
         return "br-" + nid.strip()[:12]
 
+    def recover_home(self):
+        """After a crash or kill: a leftover conversation backup means a wake was cut off. If the state never
+        recorded that wake, the conversation goes back to the backup; if it did, the backup is just stale."""
+        bak = self.host / ".home_bak"
+        if not bak.exists():
+            return None
+        marker = bak / ".backup_for_wake"
+        w = int(marker.read_text()) if marker.exists() else None
+        if w is not None and self.state["wake_no"] >= w:
+            shutil.rmtree(bak)
+            return f"stale backup for wake {w} removed"
+        shutil.rmtree(self.home, ignore_errors=True)
+        marker.unlink(missing_ok=True)
+        bak.rename(self.home)
+        (self.home / ".backup_for_wake").unlink(missing_ok=True)
+        return f"conversation rolled back to before wake {w}"
+
     def up(self):
+        msg = self.recover_home()
+        if msg:
+            print(f"{self.name}: {msg}", flush=True)
         if subprocess.run(["docker", "network", "inspect", self.net], capture_output=True).returncode:
             subprocess.check_call(["docker", "network", "create", "--internal", self.net], stdout=subprocess.DEVNULL)
         rule = ["INPUT", "-i", self.bridge(), "-j", "DROP"]
@@ -972,6 +992,7 @@ class Run:
                 bak = self.host / ".home_bak"
                 shutil.rmtree(bak, ignore_errors=True)
                 subprocess.check_call(["cp", "-a", str(self.home), str(bak)])
+                (bak / ".backup_for_wake").write_text(str(wake_no))
             t_start = time.time()
             try:
                 rc, stdout, stderr = self.launch_agent(prompt, t, timeout_s, session=session)
@@ -980,6 +1001,7 @@ class Run:
                     subprocess.run(["docker", "kill", f"aistock-{self.name}-agent"], capture_output=True)
                     shutil.rmtree(self.home, ignore_errors=True)
                     (self.host / ".home_bak").rename(self.home)
+                    (self.home / ".backup_for_wake").unlink(missing_ok=True)
                 raise
             elapsed = time.time() - t_start
             try:
@@ -991,6 +1013,7 @@ class Run:
                 if session:  # put the conversation back as it was before this wake
                     shutil.rmtree(self.home, ignore_errors=True)
                     (self.host / ".home_bak").rename(self.home)
+                    (self.home / ".backup_for_wake").unlink(missing_ok=True)
                 fail = f"{wake_no:04d}.failed-{int(time.time())}"
                 (self.wakes / f"{fail}.json").write_text(stdout or "")
                 (self.wakes / f"{fail}.stderr").write_text(stderr or "")
@@ -1003,7 +1026,6 @@ class Run:
             self.keep_trajectory(wake_no, t_start, sizes0)
             if session:
                 st["session_id"] = meta.get("session_id") or session[1]
-                shutil.rmtree(self.host / ".home_bak", ignore_errors=True)
             if target_new is not None:
                 st["target_period"] = target_new
                 if target_done:
@@ -1153,6 +1175,7 @@ class Run:
                   wake_no=wake_no, account=acct.to_dict(),
                   done=bool(acct.liquidated or all_gone or (end is not None and t_next >= end)))
         self.save(st)
+        shutil.rmtree(self.host / ".home_bak", ignore_errors=True)  # only once the wake is part of the state
         self.mkt.prune_minutes(self.k_of(t_next) - KEEP_MINUTES)
         return wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta
 

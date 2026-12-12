@@ -9,6 +9,8 @@ import argparse
 import json
 import shutil
 import sys
+import signal
+import subprocess
 import threading
 import time
 import traceback
@@ -62,8 +64,13 @@ def main():
 
     active, dropped = set(), {}
     cond = threading.Condition()
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    signal.signal(signal.SIGHUP, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     def pick():
+        if stopping.is_set():
+            return None
         cand = [n for n, r in runs.items() if n not in active and n not in dropped and not r.state["done"]]
         return min(cand, key=lambda n: pd.Timestamp(runs[n].state["t"])) if cand else None
 
@@ -111,7 +118,16 @@ def main():
         for th in threads:
             th.join()
     except KeyboardInterrupt:
-        log("queue interrupted; in-flight wakes are discarded (state not advanced)")
+        # Only the main thread sees the interrupt. Stop handing out wakes and kill the running agents: each worker's
+        # wake then fails through the normal path, which restores its conversation and leaves the state unchanged.
+        stopping.set()
+        with cond:
+            busy = sorted(active)
+        log(f"queue interrupted; aborting in-flight wakes {busy} (conversation rolled back, state not advanced)")
+        for n in busy:
+            subprocess.run(["docker", "kill", f"aistock-{n}-agent"], capture_output=True)
+        for th in threads:
+            th.join(120)
     finally:
         for r in runs.values():
             r.down()
