@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import hashlib
+import threading
 import tempfile
 import time
 import uuid
@@ -33,6 +35,24 @@ VIEW_1H_DAYS = 365
 APPEND_TAIL = 1000
 NS_H = 3_600_000_000_000
 KEEP_MINUTES = 4 * 1440
+VIEW_CACHE = ROOT / "runs" / "_viewcache"  # market views shared by every run on the same market
+VIEW_CACHE_KEEP = 16  # per-wake snapshots kept per market (old ones stay alive in runs' /sim via hard links)
+_VC_LOCK = threading.Lock()
+_VC_KEYLOCKS = {}
+
+
+def _keylock(key):
+    with _VC_LOCK:
+        return _VC_KEYLOCKS.setdefault(key, threading.Lock())
+
+
+def _link_into(src, dst):
+    if dst.exists() and os.path.samefile(src, dst):  # rename() onto the same inode would leave tmp behind
+        return
+    tmp = dst.with_name(dst.name + ".lnk")
+    tmp.unlink(missing_ok=True)
+    os.link(src, tmp)
+    os.replace(tmp, dst)
 
 
 SCHEDULE = {
@@ -233,21 +253,27 @@ class Run:
         pd.DataFrame(rows).to_csv(f, mode="a", header=not f.exists(), index=False)
 
     # ---------- sandbox view ----------
-    def write_view(self, k):
+    def market_key(self):
+        """Identifies the market and view layout: runs with the same key see byte-identical market files."""
+        cfg = self.state["cfg"]
+        blob = (self.host / "universe.json").read_bytes() + json.dumps(
+            [cfg.get(x) for x in ("seed", "mirror", "start", "collatz", "t0")], default=str).encode()
+        return hashlib.sha1(blob).hexdigest()[:12]
+
+    def gen_market_view(self, k, d):
+        """market.csv, bars_1d/, bars_5m/ at minute k (identical for every run on this market)."""
         h = k // 60
-        fmt = "%.6g"
         hourly = self.mkt.hourly(h)
         rows = []
         live = set(self.tradable(k))
+        for sub in ("bars_1d", "bars_5m"):
+            (d / sub).mkdir(parents=True, exist_ok=True)
         for i, c in enumerate(self.coins):
             s, hl = c["symbol"], c["listing_minute"] // 60
             if s not in live:
-                for sub in ("bars_1d", "bars_1h", "bars_5m"):
-                    (self.sim / sub / f"{s}.csv").unlink(missing_ok=True)
                 continue
             hf = frame(hourly, i, hl, h, self.t0_ns)
-            fast_csv(add_indicators(resample(hf, "1D")), self.sim / "bars_1d" / f"{s}.csv")
-            self.write_1h(s, i, hl, h, hf, fmt)
+            fast_csv(add_indicators(resample(hf, "1D")), d / "bars_1d" / f"{s}.csv")
             k5 = max(k - 3 * 1440 - 99 * 5, c["listing_minute"])
             b5 = minute_bars(self.mkt.minutes(i, k5, k), k5, self.t0_ns, "5min")
             r5 = np.abs(np.log(b5["close"] / b5["open"])).to_numpy() + 1e-9
@@ -255,7 +281,7 @@ class Run:
             share = pd.Series(r5 + r5.mean() * 0.5, index=b5.index).groupby(hour).transform(lambda x: x / x.sum())
             hv = pd.Series(hourly["volume"][i, (hour.asi8 - self.t0_ns) // 3_600_000_000_000], index=b5.index)
             b5["volume"] = hv * share
-            fast_csv(add_indicators(b5).iloc[-3 * 288:], self.sim / "bars_5m" / f"{s}.csv")
+            fast_csv(add_indicators(b5).iloc[-3 * 288:], d / "bars_5m" / f"{s}.csv")
             cl = hourly["close"][i]
 
             def chg(hours):
@@ -266,7 +292,73 @@ class Run:
                          "chg_24h_pct": fnum(chg(24)), "chg_7d_pct": fnum(chg(168)),
                          "volume_24h_usdt": round(float((hourly["volume"][i, h - 24:h]
                                                         * hourly["close"][i, h - 24:h]).sum()))})
-        pd.DataFrame(rows).to_csv(self.sim / "market.csv", index=False)
+        pd.DataFrame(rows).to_csv(d / "market.csv", index=False)
+        for f in [d, *d.rglob("*")]:
+            os.chown(f, AGENT_UID, AGENT_UID)
+
+    def market_view(self, k):
+        """Cached market view for minute k: generated once, then hard-linked into every run that wakes at k."""
+        key = self.market_key()
+        base = VIEW_CACHE / key
+        d = base / f"k{k}"
+        with _keylock(key):
+            if not d.exists():
+                tmp = base / f".tmp-k{k}"
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp.mkdir(parents=True)
+                self.gen_market_view(k, tmp)
+                tmp.rename(d)
+                snaps = sorted((p for p in base.glob("k*") if p.is_dir()), key=lambda p: p.stat().st_mtime)
+                for old in snaps[:-VIEW_CACHE_KEEP]:
+                    shutil.rmtree(old, ignore_errors=True)
+            os.utime(d)
+        return d
+
+    def h1_lines(self, s, i, hl):
+        """Precomputed 1-hour bars with indicators for the whole run (header + one line per hour) and the byte offset
+        where each hour's line ends; built once per market. Indicators are causal, so the line for an hour does not
+        depend on how far the file extends: slicing it is identical to computing it at wake time."""
+        key = self.market_key()
+        d = VIEW_CACHE / key / "h1"
+        f, fo = d / f"{s}.csv", d / f"{s}.off.npy"
+        with _keylock(key + "/h1/" + s):
+            if not fo.exists():
+                d.mkdir(parents=True, exist_ok=True)
+                h_view = max(hl, self.k_of(self.state["cfg"]["t0"]) // 60 - VIEW_1H_DAYS * 24)
+                warm0 = max(h_view - hl - 200, 0)
+                cfg = self.state["cfg"]
+                end = cfg.get("end") or str(pd.Timestamp(cfg["t0"]) + pd.Timedelta(days=400))
+                h_end = self.k_of(end) // 60 + 48
+                hf = frame(self.mkt.hourly(h_end), i, hl, h_end, self.t0_ns)
+                df = add_indicators(hf.iloc[warm0:]).loc[self.time_of(h_view * 60):]
+                tmp = f.with_suffix(".tmp")
+                fast_csv(df, tmp)
+                raw = tmp.read_bytes()
+                ends = np.flatnonzero(np.frombuffer(raw, dtype=np.uint8) == 10).astype(np.int64) + 1
+                # ends[0] closes the header; ends[1 + j] closes hour (h_first + j)
+                h_first = int((df.index[0].value - self.t0_ns) // NS_H)
+                np.save(fo.with_suffix(".tmp.npy"), np.concatenate([[h_first], ends]))
+                tmp.replace(f)
+                fo.with_suffix(".tmp.npy").replace(fo)
+        meta = np.load(fo)
+        return f, int(meta[0]), meta[1:]
+
+    def write_view(self, k):
+        h = k // 60
+        d = self.market_view(k)
+        live = set(self.tradable(k))
+        for sub in ("bars_1d", "bars_5m", "bars_1h"):
+            (self.sim / sub).mkdir(exist_ok=True)
+        for i, c in enumerate(self.coins):
+            s = c["symbol"]
+            if s not in live:
+                for sub in ("bars_1d", "bars_1h", "bars_5m"):
+                    (self.sim / sub / f"{s}.csv").unlink(missing_ok=True)
+                continue
+            for sub in ("bars_1d", "bars_5m"):
+                _link_into(d / sub / f"{s}.csv", self.sim / sub / f"{s}.csv")
+            self.write_1h(s, i, c["listing_minute"] // 60, h)
+        _link_into(d / "market.csv", self.sim / "market.csv")
         self.write_account_view(Portfolio.from_dict(self.state["account"]), k)
         for p in [self.sim, *self.sim.rglob("*")]:
             os.chown(p, AGENT_UID, AGENT_UID)
@@ -295,24 +387,30 @@ class Run:
             os.chown(self.sim / name, AGENT_UID, AGENT_UID)
         os.chown(self.sim / "account.json", AGENT_UID, AGENT_UID)
 
-    def write_1h(self, s, i, hl, h, hf, fmt):
-        """1-hour bars from 365 days before t0 (or listing) onwards. Rows already written never change, so only the
-        hours since the last wake are appended; their indicators come from the last APPEND_TAIL rows, which gives
-        the same 6-significant-digit values as recomputing from the start (EMA weights decay below 1e-30)."""
+    def write_1h(self, s, i, hl, h):
+        """1-hour bars from 365 days before t0 (or listing) up to hour h, copied from the precomputed lines; rows
+        already in the file never change, so only the hours since the last wake are appended."""
+        src, h_first, ends = self.h1_lines(s, i, hl)
         f = self.sim / "bars_1h" / f"{s}.csv"
-        h_view = max(hl, self.k_of(self.state["cfg"]["t0"]) // 60 - VIEW_1H_DAYS * 24)
-        warm0 = max(h_view - hl - 200, 0)  # offset into hf where the indicators start
+        n = h - h_first  # rows to show: hours h_first .. h-1
         done = self.h1_done.get(s)
         if done is None and f.exists() and f.stat().st_size:
             with open(f, "rb") as fh:
                 fh.seek(max(f.stat().st_size - 4096, 0))
                 last = fh.read().decode().rstrip("\n").rsplit("\n", 1)[-1].split(",", 1)[0]
             done = int((pd.Timestamp(last).value - self.t0_ns) // NS_H) + 1
-        if done is None or done <= h_view or done > h:
-            fast_csv(add_indicators(hf.iloc[warm0:]).loc[self.time_of(h_view * 60):], f)
-        elif done < h:
-            tail = hf.iloc[max(warm0, done - hl - APPEND_TAIL):]
-            fast_csv(add_indicators(tail).loc[self.time_of(done * 60):], f, mode="a", header=False)
+        with open(src, "rb") as fs:
+            if done is None or done <= h_first or done > h:
+                fs.seek(0)
+                data = fs.read(int(ends[n]) if n > 0 else int(ends[0]))
+                tmp = f.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(f)
+            elif done < h:
+                a, b = int(ends[done - h_first]), int(ends[n])
+                fs.seek(a)
+                with open(f, "ab") as fo:
+                    fo.write(fs.read(b - a))
         self.h1_done[s] = h
 
     # ---------- sandbox infra ----------
