@@ -296,8 +296,9 @@ class Run:
         for f in [d, *d.rglob("*")]:
             os.chown(f, AGENT_UID, AGENT_UID)
 
-    def market_view(self, k):
-        """Cached market view for minute k: generated once, then hard-linked into every run that wakes at k."""
+    def market_view(self, k, link=None):
+        """Cached market view for minute k: generated once, then hard-linked into every run that wakes at k.
+        link(d) runs under the market's lock, so a snapshot cannot be evicted while it is being linked."""
         key = self.market_key()
         base = VIEW_CACHE / key
         d = base / f"k{k}"
@@ -310,8 +311,11 @@ class Run:
                 tmp.rename(d)
                 snaps = sorted((p for p in base.glob("k*") if p.is_dir()), key=lambda p: p.stat().st_mtime)
                 for old in snaps[:-VIEW_CACHE_KEEP]:
-                    shutil.rmtree(old, ignore_errors=True)
+                    if time.time() - old.stat().st_mtime > 600:
+                        shutil.rmtree(old, ignore_errors=True)
             os.utime(d)
+            if link:
+                link(d)
         return d
 
     def h1_lines(self, s, i, hl):
@@ -345,20 +349,23 @@ class Run:
 
     def write_view(self, k):
         h = k // 60
-        d = self.market_view(k)
         live = set(self.tradable(k))
         for sub in ("bars_1d", "bars_5m", "bars_1h"):
             (self.sim / sub).mkdir(exist_ok=True)
+
+        def link(d):
+            for s in live:
+                for sub in ("bars_1d", "bars_5m"):
+                    _link_into(d / sub / f"{s}.csv", self.sim / sub / f"{s}.csv")
+            _link_into(d / "market.csv", self.sim / "market.csv")
+        self.market_view(k, link)
         for i, c in enumerate(self.coins):
             s = c["symbol"]
             if s not in live:
                 for sub in ("bars_1d", "bars_1h", "bars_5m"):
                     (self.sim / sub / f"{s}.csv").unlink(missing_ok=True)
                 continue
-            for sub in ("bars_1d", "bars_5m"):
-                _link_into(d / sub / f"{s}.csv", self.sim / sub / f"{s}.csv")
             self.write_1h(s, i, c["listing_minute"] // 60, h)
-        _link_into(d / "market.csv", self.sim / "market.csv")
         self.write_account_view(Portfolio.from_dict(self.state["account"]), k)
         for p in [self.sim, *self.sim.rglob("*")]:
             os.chown(p, AGENT_UID, AGENT_UID)

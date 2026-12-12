@@ -11,6 +11,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import pandas as pd
@@ -97,7 +98,7 @@ def main():
                 log(f"{name} STOPPED: {e}", run=name)
             except Exception as e:  # keep the other runs going; the failed wake did not advance state
                 dropped[name] = repr(e)
-                log(f"{name} CRASHED: {e!r}", run=name)
+                log(f"{name} CRASHED: {e!r}\n{traceback.format_exc()}", run=name)
             finally:
                 with cond:
                     active.discard(name)
