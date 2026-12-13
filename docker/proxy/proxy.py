@@ -1,7 +1,11 @@
-"""Egress proxy for the sandboxed agent: the only route out, only to api.anthropic.com.
+"""Egress proxy for the sandboxed agent: the only route out, only to the model provider's API.
 
-The real OAuth token lives only here; the agent container holds a placeholder.
+The real credential lives only here; the agent container holds a placeholder.
 Server-side web tools are stripped so the agent cannot reach the internet through the API.
+
+PROVIDER=anthropic (default): api.anthropic.com with CLAUDE_CODE_OAUTH_TOKEN.
+PROVIDER=ark: Volcengine Ark Coding Plan (Anthropic-compatible) with ARK_API_KEY; every request's
+"model" is rewritten to PROVIDER_MODEL so Claude Code's helper calls cannot use another model.
 """
 import http.server
 import json
@@ -10,8 +14,15 @@ import time
 import urllib.error
 import urllib.request
 
-UPSTREAM = "https://api.anthropic.com"
-TOKEN = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+PROVIDER = os.environ.get("PROVIDER", "anthropic")
+if PROVIDER == "ark":
+    UPSTREAM = os.environ.get("ARK_BASE", "https://ark.cn-beijing.volces.com/api/coding")
+    TOKEN = os.environ["ARK_API_KEY"]
+    FORCE_MODEL = os.environ["PROVIDER_MODEL"]
+else:
+    UPSTREAM = "https://api.anthropic.com"
+    TOKEN = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+    FORCE_MODEL = None
 LOG = "/logs/proxy.jsonl"
 BLOCKED_TOOL_PREFIXES = ("web_search", "web_fetch", "code_execution", "computer")
 DROP_HEADERS = {"host", "content-length", "accept-encoding", "authorization", "x-api-key", "connection"}
@@ -40,10 +51,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if raw and self.path.startswith("/v1/messages"):
             body = json.loads(raw)
             dropped = strip_server_tools(body)
+            rec["model"] = body.get("model")
+            if FORCE_MODEL and body.get("model") != FORCE_MODEL:
+                rec["model_rewritten_to"] = body["model"] = FORCE_MODEL
             if dropped:
                 rec["dropped_tools"] = dropped
+            if dropped or "model_rewritten_to" in rec:
                 raw = json.dumps(body).encode()
-            rec["model"] = body.get("model")
         headers = {k: v for k, v in self.headers.items() if k.lower() not in DROP_HEADERS}
         headers["authorization"] = f"Bearer {TOKEN}"
         req = urllib.request.Request(UPSTREAM + self.path, data=raw or None, headers=headers, method=method)

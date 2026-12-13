@@ -168,7 +168,7 @@ class Run:
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
              sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None,
-             reflect=False):
+             reflect=False, provider="anthropic"):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -192,6 +192,8 @@ class Run:
                    chat=CHAT_DEFAULT if wake_mode == "chat" else None, persist=persist, target=target)
         if reflect:
             cfg["reflect"] = True
+        if provider != "anthropic":
+            cfg["provider"] = provider
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "target_period": {"n": 1, "start": t0, "eq0": cash} if target else None,
                    "account": Portfolio(cash).to_dict(), "done": False})
@@ -463,8 +465,26 @@ class Run:
         if subprocess.run(["docker", "inspect", self.proxy], capture_output=True).returncode:
             subprocess.check_call(["docker", "run", "-d", "--name", self.proxy, "--network", self.net,
                                    "--env-file", str(ENV_FILE), "-v", f"{self.plogs}:/logs",
+                                   *self.provider_env(),
                                    "aistock-proxy"], stdout=subprocess.DEVNULL)
             subprocess.check_call(["docker", "network", "connect", "bridge", self.proxy])
+
+    def provider_env(self):
+        """Proxy settings for a non-Anthropic model provider (cfg["provider"])."""
+        cfg = self.state["cfg"]
+        if cfg.get("provider", "anthropic") == "anthropic":
+            return []
+        return ["-e", f"PROVIDER={cfg['provider']}", "-e", f"PROVIDER_MODEL={cfg['model']}"]
+
+    def agent_auth_env(self):
+        """Placeholder credentials and model pins for the agent container; the proxy holds the real key."""
+        cfg = self.state["cfg"]
+        if cfg.get("provider", "anthropic") == "anthropic":
+            return ["-e", f"CLAUDE_CODE_OAUTH_TOKEN={PLACEHOLDER_TOKEN}"]
+        m = cfg["model"]
+        return ["-e", "ANTHROPIC_AUTH_TOKEN=placeholder-not-a-real-key", "-e", f"ANTHROPIC_MODEL={m}",
+                "-e", f"ANTHROPIC_DEFAULT_HAIKU_MODEL={m}", "-e", f"ANTHROPIC_DEFAULT_SONNET_MODEL={m}",
+                "-e", f"ANTHROPIC_DEFAULT_OPUS_MODEL={m}", "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={m}"]
 
     def down(self):
         subprocess.run(["docker", "rm", "-f", self.proxy], capture_output=True)
@@ -481,7 +501,7 @@ class Run:
         cmd = ["docker", "run", "--rm", "--name", cname, "--network", self.net,
                "--memory", "4g", "--cpus", "1", "--pids-limit", "512",
                "-e", f"FAKETIME={offset:+d}", "-e", "HOME=/home/trader",
-               "-e", f"CLAUDE_CODE_OAUTH_TOKEN={PLACEHOLDER_TOKEN}",
+               *self.agent_auth_env(),
                "-e", f"ANTHROPIC_BASE_URL=http://{self.proxy}:8080",
                "-e", "DISABLE_AUTOUPDATER=1", "-e", "DISABLE_TELEMETRY=1",
                "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
@@ -1218,6 +1238,8 @@ def main():
     ap.add_argument("--end", default=None, help="optional simulated end time; default: open-ended")
     ap.add_argument("--cash", type=float, default=2279.77)
     ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--provider", choices=["anthropic", "ark"], default="anthropic",
+                    help="ark: Volcengine Ark Coding Plan (Doubao etc.) through Claude Code; key ARK_API_KEY in .env")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-wakes", type=int, default=10**9)
     ap.add_argument("--timeout", type=int, default=1800)
@@ -1231,7 +1253,7 @@ def main():
                a.sigma_fixed, a.drift_sd,
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None, persist=a.persist,
-               target=TARGET_DEFAULT if a.target else None, reflect=a.reflect)
+               target=TARGET_DEFAULT if a.target else None, reflect=a.reflect, provider=a.provider)
     r.load()
     if a.copy_market_from:
         r.copy_market_from(a.copy_market_from)
