@@ -52,6 +52,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(raw)
             dropped = strip_server_tools(body)
             rec["model"] = body.get("model")
+            if os.environ.get("LOG_REQ_SHAPE"):  # block types per message, no content
+                rec["shape"] = [[m.get("role"), [b.get("type") for b in m["content"]] if isinstance(m.get("content"), list)
+                                 else "text"] for m in body.get("messages", [])]
+                rec["thinking_param"] = body.get("thinking")
             if FORCE_MODEL and body.get("model") != FORCE_MODEL:
                 rec["model_rewritten_to"] = body["model"] = FORCE_MODEL
             if dropped:
