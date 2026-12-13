@@ -53,7 +53,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             dropped = strip_server_tools(body)
             rec["model"] = body.get("model")
             if os.environ.get("LOG_REQ_SHAPE"):  # block types per message, no content
-                rec["shape"] = [[m.get("role"), [b.get("type") for b in m["content"]] if isinstance(m.get("content"), list)
+                def blk(b):
+                    if b.get("type") == "thinking":  # lengths only: thinking text, signature
+                        return ["thinking", len(b.get("thinking") or ""), len(b.get("signature") or "")]
+                    return b.get("type")
+                rec["shape"] = [[m.get("role"), [blk(b) for b in m["content"]] if isinstance(m.get("content"), list)
                                  else "text"] for m in body.get("messages", [])]
                 rec["thinking_param"] = body.get("thinking")
             if FORCE_MODEL and body.get("model") != FORCE_MODEL:
