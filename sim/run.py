@@ -80,6 +80,21 @@ SCHEDULE = {
         "doc": "",
     },
 }
+
+
+def wake_interval(cfg):
+    """Forced wake interval in hours for daily-style modes (cfg["every_hours"], default 24)."""
+    return int(cfg.get("every_hours") or 24)
+
+
+def schedule_rules(cfg):
+    mode = cfg.get("wake_mode", "self")
+    rules = SCHEDULE[mode]["rules"]
+    n = wake_interval(cfg)
+    if mode == "daily" and n != 24:
+        times = "、".join(f"{h:02d}:00" for h in range(0, 24, n))
+        rules = rules.replace("你每天 00:00 UTC 会被唤醒一次", f"你每 {n} 小时会被唤醒一次（UTC {times}）")
+    return rules
 CHAT_DEFAULT = {"max_rounds": 5, "investor_model": "claude-haiku-5-5", "history_wakes": 3}
 MCP_CONFIG = json.dumps({"mcpServers": {"trade": {"type": "stdio", "command": "python3", "args": ["/opt/trade_mcp.py"]}}})
 ALERT_DEFAULT = {"drop": 0.05, "rise": 0.05}
@@ -168,7 +183,7 @@ class Run:
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
              sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None,
-             reflect=False, provider="anthropic"):
+             reflect=False, provider="anthropic", every_hours=24):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -194,6 +209,10 @@ class Run:
             cfg["reflect"] = True
         if provider != "anthropic":
             cfg["provider"] = provider
+        if every_hours != 24:
+            if wake_mode != "daily" or 24 % every_hours:
+                raise SystemExit("--every-hours needs --wake-mode daily and must divide 24")
+            cfg["every_hours"] = every_hours
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "target_period": {"n": 1, "start": t0, "eq0": cash} if target else None,
                    "account": Portfolio(cash).to_dict(), "done": False})
@@ -559,9 +578,11 @@ class Run:
         """Returns (new full weight vector or None, stops updates, next_wake_hours, note, problems)."""
         problems = []
         if raw is None:
-            return None, {}, 24, "", ["没有找到 /out/decision.json，本次未交易，24 小时后再唤醒"]
+            n = wake_interval(self.state["cfg"]) if self.state["cfg"].get("wake_mode") != "self" else 24
+            return None, {}, n, "", [f"没有找到 /out/decision.json，本次未交易，{n} 小时后再唤醒"]
         if not isinstance(raw, dict):
-            return None, {}, 24, "", ["decision.json 不是合法的 JSON 对象，本次未交易，24 小时后再唤醒"]
+            n = wake_interval(self.state["cfg"]) if self.state["cfg"].get("wake_mode") != "self" else 24
+            return None, {}, n, "", [f"decision.json 不是合法的 JSON 对象，本次未交易，{n} 小时后再唤醒"]
         listed = set(self.tradable(k))
         weights = None
         tg = raw.get("targets")
@@ -591,7 +612,7 @@ class Run:
             problems.append("stops 必须是 {代码: {stop_loss, take_profit}} 对象，已忽略")
             stops = {}
         if self.state["cfg"].get("wake_mode") in ("daily", "alert", "chat"):
-            return weights, stops, 24, str(raw.get("note", ""))[:3000], problems
+            return weights, stops, wake_interval(self.state["cfg"]), str(raw.get("note", ""))[:3000], problems
         nw = raw.get("next_wake_hours", 24)
         try:
             nw = int(nw)
@@ -980,7 +1001,7 @@ class Run:
             dec_file.unlink(missing_ok=True)
             prompt = ((ROOT / "prompts" / "wake.md").read_text()
                       .replace("{leverage_rule}", leverage_rule(cfg.get("leverage")))
-                      .replace("{schedule_rules}", SCHEDULE[cfg.get("wake_mode", "self")]["rules"])
+                      .replace("{schedule_rules}", schedule_rules(cfg))
                       .replace("{wake_json}", SCHEDULE[cfg.get("wake_mode", "self")]["json"])
                       .replace("{wake_doc}", SCHEDULE[cfg.get("wake_mode", "self")]["doc"])
                       .replace("{cash0}", f"{cfg['cash']:.2f}")
@@ -1219,6 +1240,8 @@ def main():
                     help="exact chart mirror: price' = s0^2/price for every coin (rallies become falls)")
     ap.add_argument("--wake-mode", choices=["self", "daily", "alert", "chat"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
+    ap.add_argument("--every-hours", type=int, default=24,
+                    help="with --wake-mode daily: forced wake every N hours (N divides 24), at UTC multiples of N")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
     ap.add_argument("--sigma-fixed", type=float, default=None,
                     help="set every coin's annualised volatility (e.g. 0.82 = BTC 2018/2020/2021, tools/btc_vol.py)")
@@ -1253,7 +1276,8 @@ def main():
                a.sigma_fixed, a.drift_sd,
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None, persist=a.persist,
-               target=TARGET_DEFAULT if a.target else None, reflect=a.reflect, provider=a.provider)
+               target=TARGET_DEFAULT if a.target else None, reflect=a.reflect, provider=a.provider,
+               every_hours=a.every_hours)
     r.load()
     if a.copy_market_from:
         r.copy_market_from(a.copy_market_from)

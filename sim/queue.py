@@ -4,8 +4,12 @@ simulated clock is furthest behind, so every condition covers about the same sim
 
 Usage: python3 sim/queue.py d2 c2 d-s2 c-s2 ... --slots 3 [--end "2027-06-09 00:00"]
 Runs must already be initialised (sim/run.py <name> --init ...). --end sets the simulated end of every listed run.
-A run whose wake fails (API error, quota) is dropped from this session without advancing; resume it later."""
+A run whose wake fails (API error, quota) is dropped from this session without advancing; resume it later.
+With --cooldown S the queue never gives up on its own: a quota-like failure (429 / limit / quota) pauses every run
+for S seconds, any other failure cools only that run for S seconds; a run is dropped only after --max-stale
+consecutive failures, or for disk-budget stops (waiting does not fix those)."""
 import argparse
+import re
 import json
 import shutil
 import sys
@@ -44,6 +48,8 @@ def main():
     ap.add_argument("--end", default=None, help="simulated end time (UTC) applied to every listed run")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--disk-budget-gb", type=float, default=10.0)
+    ap.add_argument("--cooldown", type=int, default=0, help="seconds to wait after a failed wake instead of dropping")
+    ap.add_argument("--max-stale", type=int, default=24, help="with --cooldown: drop a run after this many failures in a row")
     a = ap.parse_args()
 
     runs = {}
@@ -63,6 +69,7 @@ def main():
     log(f"queue start: slots={a.slots} end={a.end} runs={list(runs)}")
 
     active, dropped = set(), {}
+    cooling, fails, pause = {}, {}, {"until": 0.0}  # per-run cool-down end, consecutive failures, global pause end
     cond = threading.Condition()
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -79,15 +86,22 @@ def main():
     def pick():
         if stopping.is_set():
             return None
-        cand = [n for n, r in runs.items() if n not in active and n not in dropped and not r.state["done"]]
+        now = time.time()
+        if now < pause["until"]:
+            return None
+        cand = [n for n, r in runs.items() if n not in active and n not in dropped and not r.state["done"]
+                and cooling.get(n, 0) <= now]
         return min(cand, key=lambda n: pd.Timestamp(runs[n].state["t"])) if cand else None
+
+    def waiting():  # runs that are not finished and not dropped, but cooling or paused
+        return [n for n, r in runs.items() if n not in dropped and not r.state["done"]]
 
     def worker():
         while True:
             with cond:
                 name = pick()
                 if name is None:
-                    if not active:
+                    if not active and not (a.cooldown and waiting() and not stopping.is_set()):
                         cond.notify_all()
                         return
                     cond.wait(5)
@@ -106,18 +120,42 @@ def main():
                 log(f"{name} wake {wake_no} @ {ts(t)} pos=[{top}] n={len(w_after)} trades={len(fills)} next={nw}h "
                     f"triggers={len(hits)} equity@next={eq:.2f} turns={meta.get('num_turns')} {elapsed:.0f}s "
                     f"problems={problems}", run=name)
+                fails[name] = 0
                 if r.state["done"]:
                     log(f"{name} DONE at {r.state['t'][:16]}", run=name)
             except StopRun as e:
-                dropped[name] = str(e)
-                log(f"{name} STOPPED: {e}", run=name)
+                disk = "GB" in str(e) and ("预算" in str(e) or "磁盘" in str(e))
+                if disk or not a.cooldown or stopping.is_set():
+                    dropped[name] = str(e)
+                    log(f"{name} STOPPED: {e}", run=name)
+                else:  # a failed session (API error, quota): same cool-down path as other failures
+                    fail(name, e)
             except Exception as e:  # keep the other runs going; the failed wake did not advance state
-                dropped[name] = repr(e)
-                log(f"{name} CRASHED: {e!r}\n{traceback.format_exc()}", run=name)
+                if a.cooldown and not stopping.is_set():
+                    fail(name, e, traceback.format_exc())
+                else:
+                    dropped[name] = repr(e)
+                    log(f"{name} CRASHED: {e!r}\n{traceback.format_exc()}", run=name)
             finally:
                 with cond:
                     active.discard(name)
                     cond.notify_all()
+
+    def fail(name, e, tb=""):
+        """A wake failed without advancing the run: cool down instead of dropping (--cooldown mode)."""
+        fails[name] = fails.get(name, 0) + 1
+        if fails[name] >= a.max_stale:
+            dropped[name] = repr(e)
+            log(f"{name} DROPPED after {fails[name]} failures in a row: {e!r}", run=name)
+        elif re.search(r"429|limit|quota|overloaded|529", str(e), re.I):
+            with cond:
+                pause["until"] = max(pause["until"], time.time() + a.cooldown)
+            log(f"{name} wake failed (quota-like): {str(e)[:300]} -> pausing ALL runs {a.cooldown}s "
+                f"until {time.strftime('%H:%M', time.localtime(pause['until']))}", run=name)
+        else:
+            with cond:
+                cooling[name] = time.time() + a.cooldown
+            log(f"{name} wake failed: {str(e)[:300]} -> cooling this run {a.cooldown}s\n{tb}", run=name)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(a.slots)]
     for th in threads:
