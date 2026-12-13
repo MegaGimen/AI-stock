@@ -1239,7 +1239,7 @@ def main():
     ap.add_argument("--cash", type=float, default=2279.77)
     ap.add_argument("--model", default="claude-opus-5-5")
     ap.add_argument("--provider", choices=["anthropic", "ark"], default="anthropic",
-                    help="ark: Volcengine Ark Coding Plan (Doubao etc.) through Claude Code; key ARK_API_KEY in .env")
+                    help="ark: Volcengine Ark Agent Plan (Doubao etc.) through Claude Code; key ARK_API_KEY in .env")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-wakes", type=int, default=10**9)
     ap.add_argument("--timeout", type=int, default=1800)

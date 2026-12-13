@@ -4,7 +4,7 @@ The real credential lives only here; the agent container holds a placeholder.
 Server-side web tools are stripped so the agent cannot reach the internet through the API.
 
 PROVIDER=anthropic (default): api.anthropic.com with CLAUDE_CODE_OAUTH_TOKEN.
-PROVIDER=ark: Volcengine Ark Coding Plan (Anthropic-compatible) with ARK_API_KEY; every request's
+PROVIDER=ark: Volcengine Ark Agent Plan (/api/plan; ARK_BASE overrides, e.g. .../api/coding for Coding Plan) (Anthropic-compatible) with ARK_API_KEY; every request's
 "model" is rewritten to PROVIDER_MODEL so Claude Code's helper calls cannot use another model.
 """
 import http.server
@@ -16,7 +16,7 @@ import urllib.request
 
 PROVIDER = os.environ.get("PROVIDER", "anthropic")
 if PROVIDER == "ark":
-    UPSTREAM = os.environ.get("ARK_BASE", "https://ark.cn-beijing.volces.com/api/coding")
+    UPSTREAM = os.environ.get("ARK_BASE", "https://ark.cn-beijing.volces.com/api/plan")
     TOKEN = os.environ["ARK_API_KEY"]
     FORCE_MODEL = os.environ["PROVIDER_MODEL"]
 else:
