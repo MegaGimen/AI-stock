@@ -71,6 +71,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(502)
             return
         rec["status"] = resp.status
+        if os.environ.get("LOG_RESP_HEADERS"):
+            rec["resp_headers"] = {k: v for k, v in resp.headers.items()
+                                   if k.lower() not in ("set-cookie", "authorization", "x-api-key")}
         log(rec)
         self.send_response(resp.status)
         for k, v in resp.headers.items():
