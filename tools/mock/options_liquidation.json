@@ -1,0 +1,2 @@
+[{"options": {"transfer_to_options": 1500}, "targets": {"TRE": 60}, "note": "max leverage"},
+ null, null, {"options": {"transfer_to_options": -300}, "targets": {"TRE": 0.5}, "note": "refill"}]

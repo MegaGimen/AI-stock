@@ -21,6 +21,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 from engine import Portfolio  # noqa: E402
+import options as opt  # noqa: E402
 import alice  # noqa: E402
 import client  # noqa: E402
 from market import COLLATZ_DEFAULT, COLLATZ_TERMINAL, NS_M, terminal_collatz_params, MarketStore, add_indicators, frame, minute_bars, resample, universe_params  # noqa: E402
@@ -183,7 +184,7 @@ class Run:
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
              sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None,
-             reflect=False, provider="anthropic", every_hours=24):
+             reflect=False, provider="anthropic", every_hours=24, options=False):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -213,9 +214,14 @@ class Run:
             if wake_mode != "daily" or 24 % every_hours:
                 raise SystemExit("--every-hours needs --wake-mode daily and must divide 24")
             cfg["every_hours"] = every_hours
+        if options:
+            if wake_mode not in ("daily", "self"):
+                raise SystemExit("--options needs --wake-mode daily or self")
+            cfg["options"] = dict(opt.OPTIONS_DEFAULT)
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "target_period": {"n": 1, "start": t0, "eq0": cash} if target else None,
-                   "account": Portfolio(cash).to_dict(), "done": False})
+                   "account": Portfolio(cash).to_dict(), "done": False,
+                   **({"options_book": opt.new_book()} if options else {})})
         for d in (self.sim, self.work, self.out, self.home, *self.sim.iterdir(), *self.home.iterdir()):
             os.chown(d, AGENT_UID, AGENT_UID)
 
@@ -240,6 +246,20 @@ class Run:
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1, default=float))
         tmp.replace(self.host / "state.json")
         self.state = state
+
+    def desk(self):
+        return opt.OptionDesk(self) if self.state["cfg"].get("options") else None
+
+    def total_equity(self, k, acct=None, book=None):
+        """Futures equity, plus (options runs) the options account: cash + positions at mid."""
+        prices = self.prices(k)
+        acct = acct or Portfolio.from_dict(self.state["account"])
+        eq = acct.equity(prices)
+        d = self.desk()
+        if d:
+            book = book or self.state["options_book"]
+            eq += book["cash"] + d.value(book, k, prices)
+        return eq
 
     def tradable(self, k):
         """Symbols that can be traded at minute k: listed, and not yet delisted (terminal 3n+1 markets)."""
@@ -414,8 +434,29 @@ class Run:
                 "net_exposure": sum(p["weight"] for p in positions),
                 "realized_pnl": a.realized_pnl, "fees_paid": a.fees_paid, "positions": positions}
 
-    def write_account_view(self, a, k):
-        (self.sim / "account.json").write_text(json.dumps(self.account_dict(a, k), indent=1))
+    def write_account_view(self, a, k, book=None):
+        view = self.account_dict(a, k)
+        d = self.desk()
+        if d:
+            prices, book = self.prices(k), book or self.state["options_book"]
+            pos = d.positions_view(book, k, prices)
+            fut = {key: v for key, v in view.items() if key not in ("time", "total_return_pct")}
+            fut["max_transfer_out"] = d.futures_transfer_cap(a, prices)
+            ov = sum(p["value"] for p in pos)
+            total = view["equity"] + book["cash"] + ov
+            view = {"time": view["time"], "total_equity": total,
+                    "total_return_pct": (total / self.state["cfg"]["cash"] - 1) * 100,
+                    "futures_account": fut,
+                    "options_account": {"cash": book["cash"], "positions_value": ov,
+                                        "premium_paid_total": book["premium_paid"],
+                                        "sale_proceeds_total": book["sale_proceeds"],
+                                        "settlement_payout_total": book["settled"], "positions": pos}}
+            pd.DataFrame(d.chain(k, prices, self.tradable(k))).to_csv(self.sim / "options.csv", index=False)
+            os.chown(self.sim / "options.csv", AGENT_UID, AGENT_UID)
+            src = self.host / "options_trades.csv"
+            (self.sim / "options_trades.csv").write_bytes(src.read_bytes() if src.exists() else b"")
+            os.chown(self.sim / "options_trades.csv", AGENT_UID, AGENT_UID)
+        (self.sim / "account.json").write_text(json.dumps(view, indent=1))
         names = ("trades.csv", "equity_1h.csv") if self.state["cfg"].get("wake_mode") == "chat" else \
             ("trades.csv", "decisions.csv", "equity_1h.csv")
         for name in names:
@@ -986,6 +1027,23 @@ class Run:
                 f"目前本期盈亏 {gain:+.0f} U，{state}，剩 {left:g} 天。")
 
     # ---------- one wake ----------
+    def options_prompt(self, prompt):
+        """Insert the options rules into a rendered wake prompt (prompts/wake.md itself stays unchanged)."""
+        cfg = self.state["cfg"]
+        for old, new in (
+                ("某个币的持仓市值 ÷ 账户净值", "某个币的持仓市值 ÷ 合约账户净值"),
+                *([("任何时候只要账户净值低于维持保证金", "任何时候只要合约账户净值低于维持保证金"),
+                   ("净值不会低于 0，净值归零则账户结束。", "合约账户净值不会低于 0；合约账户和期权账户都归零时，整个账户结束。")]
+                  if cfg.get("leverage") else []),
+                ("  - `account.json`：账户状态和当前持仓；", "  - `account.json`：合约账户、期权账户的状态和持仓，以及总权益；"),
+                ("  - `equity_1h.csv`：每小时净值。", "  - `equity_1h.csv`：每小时总权益。" + opt.FILES),
+                ("\n\n## 文件", opt.render_rule(cfg) + "\n\n## 文件"),
+                ('"note": "简短说明你的理由"', opt.JSON.strip() + '\n  "note": "简短说明你的理由"'),
+                ("\n## 本次唤醒", opt.DOC + "\n## 本次唤醒")):
+            assert prompt.count(old) == 1, old
+            prompt = prompt.replace(old, new)
+        return prompt
+
     def step(self, timeout_s):
         st, cfg = self.state, self.state["cfg"]
         t = pd.Timestamp(st["t"])
@@ -994,6 +1052,7 @@ class Run:
         self.write_view(k)
         wake_no = st["wake_no"] + 1
         mode = cfg.get("wake_mode", "self")
+        d = self.desk()  # None unless this run has an options account
         if mode == "chat":
             acct, fills, w_after, nw, problems, elapsed, meta = self.chat_wake(wake_no, t, k, prices, timeout_s)
         else:
@@ -1007,13 +1066,15 @@ class Run:
                       .replace("{cash0}", f"{cfg['cash']:.2f}")
                       .replace("{n_coins}", str(len(self.tradable(k)))).replace("{t0}", ts(cfg["t0"]))
                       .replace("{now}", ts(t)).replace("{reason}", st["reason"]).replace("{notice}", st["notice"]))
+            if d:
+                prompt = self.options_prompt(prompt)
             if cfg.get("persist"):
                 prompt = prompt.replace("**你不会记得以前的唤醒**，跨唤醒的记忆只能靠 `/work` 里的文件。", PERSIST_MEMORY)
             target_new = None
             if cfg.get("target"):
                 head, rest = prompt.split("\n\n", 1)
                 prompt = head + "\n" + self.target_rule() + "\n\n" + rest
-                eq_now = Portfolio.from_dict(st["account"]).equity(prices)
+                eq_now = self.total_equity(k)
                 target_new, target_done, tmsg = self.target_update(t, eq_now)
                 prompt += "\n## 本期目标进度\n" + self.target_progress(target_new, t, eq_now) + "\n"
                 if tmsg:
@@ -1091,7 +1152,17 @@ class Run:
             acct = Portfolio.from_dict(st["account"])
             eq_before = acct.equity(prices)
             self.snapshot(wake_no, "before", acct, prices)
+            opt_problems = []
+            if d:  # options first (sell -> transfer -> buy); futures weights then use the post-transfer equity
+                book = st["options_book"]
+                eq_before = self.total_equity(k, acct, book)
+                opt_rows, opt_problems = d.execute(raw.get("options") if isinstance(raw, dict) else None, book, acct,
+                                                   k, prices, self.tradable(k))
+                self.append_csv("options_trades.csv", opt_rows)
             weights, stops, nw, note, problems = self.parse_decision(raw, acct, prices, k)
+            problems = opt_problems + problems
+            if d and weights is not None and acct.equity(prices) <= 0:
+                problems.append("合约账户净值为 0，合约仓位未调整（需要先从期权账户转回资金）")
             fills = acct.rebalance(weights, prices) if weights is not None else []
             self.append_csv("trades.csv", [{"time": ts(t), "reason": "decision", **f} for f in fills])
             problems += self.apply_stops(acct, stops, prices)
@@ -1103,7 +1174,9 @@ class Run:
                 "n_positions": len(w_after), "n_trades": len(fills),
                 "targets": json.dumps(raw.get("targets") if isinstance(raw, dict) else None, ensure_ascii=False),
                 "stops": json.dumps(stops, ensure_ascii=False), "next_wake_hours": nw, "note": note,
-                "problems": "；".join(problems)}])
+                "problems": "；".join(problems),
+                **({"options": json.dumps(raw.get("options") if isinstance(raw, dict) else None, ensure_ascii=False)}
+                   if d else {})}])
             self.append_csv("wake_meta.csv", [{
                 "wake_no": wake_no, "sim_time": ts(t), "rc": rc, "elapsed_s": round(elapsed, 1),
                 "num_turns": meta.get("num_turns"), "cost_usd_est": meta.get("total_cost_usd"),
@@ -1168,11 +1241,14 @@ class Run:
                         rows_.append({"time": ts(self.time_of(j + 1)), "reason": "liquidation", **f})
                 self.append_csv("trades.csv", rows_)
                 if acct.cash <= 0:
-                    acct.cash, acct.liquidated = 0.0, True
+                    acct.cash = 0.0
+                    # with an options account, only the futures account is wiped out; the run goes on if money is left
+                    acct.liquidated = not d or not (st["options_book"]["cash"] > 0 or st["options_book"]["pos"])
                 events.append((j, acct.cash, {}))
-                alerts_.append(f"账户爆仓，全部持仓被强制平仓，剩 {acct.cash:.2f} U")
-                done_.append(f"账户净值于 {ts(self.time_of(j + 1))} 低于维持保证金，全部持仓被强制平仓"
-                             f"（另收 {lev['liq_fee'] * 100:g}% 强平费），平仓后净值 {acct.cash:.2f} USDT")
+                acc_ = "合约账户" if d else "账户"
+                alerts_.append(f"{acc_}爆仓，全部持仓被强制平仓，剩 {acct.cash:.2f} U")
+                done_.append(f"{acc_}净值于 {ts(self.time_of(j + 1))} 低于维持保证金，全部持仓被强制平仓"
+                             f"（另收 {lev['liq_fee'] * 100:g}% 强平费），平仓后{'合约账户' if d else ''}净值 {acct.cash:.2f} USDT")
                 k_wake = k_wake if daily else min(((j + 1 + 59) // 60) * 60, k_next)
             if done_ or alerted:
                 k_next, t_next = k_wake, self.time_of(k_wake)
@@ -1196,6 +1272,10 @@ class Run:
         h0, h1 = k // 60, k_next // 60
         hourly = self.mkt.hourly(h1)
         rows = []
+        if d:
+            book = st["options_book"]
+            sets = d.settlements(book, k, k_next)
+            osyms = sorted({p_["symbol"] for p_ in book["pos"].values()})
         for hh in range(h0, h1):
             end_min = (hh + 1) * 60
             c_now, u_now = state0
@@ -1205,6 +1285,21 @@ class Run:
             px = hourly["close"][:, hh]
             eq = c_now + sum(u * px[self.sym_idx[s]] for s, u in u_now.items())
             gross = sum(abs(u * px[self.sym_idx[s]]) for s, u in u_now.items())
+            if d:
+                ov = d.value_at_hour_end(book, sets, end_min, {s: float(px[self.sym_idx[s]]) for s in osyms})
+                rows.append({"time": self.time_of(hh * 60).strftime("%Y-%m-%d %H:%M"), "equity": round(eq + ov, 4),
+                             "gross_exposure": round(gross / eq, 4) if eq > 0 else 0,
+                             "futures_equity": round(eq, 4), "options_value": round(ov, 4)})
+                if eq <= 0 and u_now:  # futures account wiped out between checks: close it, keep the options account
+                    for s in list(acct.pos):
+                        acct.trade_to(s, 0.0, float(px[self.sym_idx[s]]))
+                    acct.cash = 0.0
+                    if ov <= 0:
+                        acct.liquidated = True
+                    reason = "合约账户净值归零，合约持仓已强制平仓"
+                    t_next = self.time_of(end_min)
+                    break
+                continue
             rows.append({"time": self.time_of(hh * 60).strftime("%Y-%m-%d %H:%M"), "equity": round(eq, 4),
                          "gross_exposure": round(gross / eq, 4) if eq > 0 else 0})
             if eq <= 0:
@@ -1215,6 +1310,10 @@ class Run:
                 t_next = self.time_of(end_min)
                 break
         self.append_csv("equity_1h.csv", rows)
+        if d:  # settle what expired up to the (possibly shortened) next wake
+            k_end = self.k_of(t_next)
+            self.append_csv("options_trades.csv", d.settle(book, [x for x in sets if x[0] <= k_end]))
+            st["options_book"] = book
         gone = sorted(set(self.tradable(k)) - set(self.tradable(k_next)))
         notice = "- 上次决策的问题：" + "；".join(problems) if problems else ""
         if gone:
@@ -1240,6 +1339,8 @@ def main():
                     help="exact chart mirror: price' = s0^2/price for every coin (rallies become falls)")
     ap.add_argument("--wake-mode", choices=["self", "daily", "alert", "chat"], default="self",
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
+    ap.add_argument("--options", action="store_true",
+                    help="next stage: separate options account; the agent may buy European options (sim/options.py)")
     ap.add_argument("--every-hours", type=int, default=24,
                     help="with --wake-mode daily: forced wake every N hours (N divides 24), at UTC multiples of N")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
@@ -1277,7 +1378,7 @@ def main():
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None, persist=a.persist,
                target=TARGET_DEFAULT if a.target else None, reflect=a.reflect, provider=a.provider,
-               every_hours=a.every_hours)
+               every_hours=a.every_hours, options=a.options)
     r.load()
     if a.copy_market_from:
         r.copy_market_from(a.copy_market_from)
@@ -1292,8 +1393,7 @@ def main():
             if shutil.disk_usage(ROOT).free < 3e9:
                 raise StopRun("磁盘剩余不足 3 GB")
             wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta = r.step(a.timeout)
-            acct = Portfolio.from_dict(r.state["account"])
-            eq = acct.equity(r.prices(r.k_of(r.state["t"])))
+            eq = r.total_equity(r.k_of(r.state["t"]))
             top = ", ".join(f"{s}:{w:+.2f}" for s, w in sorted(w_after.items(), key=lambda x: -abs(x[1]))[:6])
             print(f"[{time.strftime('%H:%M:%S')}] wake {wake_no} @ {ts(t)} pos=[{top}] n={len(w_after)} "
                   f"trades={len(fills)} next={nw}h triggers={len(hits)} equity@next={eq:.2f} "
