@@ -37,8 +37,9 @@ def meta_of(prompt):
             "gap": float(gap) if gap else 0.0, "days_left": int(days)}
 
 
+ALL = "--all" in sys.argv     # one read point per wake: the reply start right after the wake prompt; no filtering
 rng = random.Random(0)
-for run in sys.argv[1:]:
+for run in [x for x in sys.argv[1:] if not x.startswith("--")]:
     name = run.rstrip("/").split("/")[-1]
     preface = open(f"{run}/wakes/0001.prompt.md").read().split("## 本次唤醒")[0].strip()
     segs = []
@@ -64,6 +65,7 @@ for run in sys.argv[1:]:
     for f in sorted(glob.glob(f"{run}/wakes/[0-9][0-9][0-9][0-9].session.jsonl")):
         wake = int(f.split("/")[-1][:4])
         pending_after = []
+        wp = None             # index of this wake's prompt in the current segment
         pending = []          # this wake's messages before a compaction boundary (kept after the summary)
         meta, texts = None, []
         for l in open(f):
@@ -84,14 +86,16 @@ for run in sys.argv[1:]:
                         i = add(dict(pm))
                         if pm.get("_wake_prompt"):
                             seg["wake_starts"].append({"wake": wake, "msg": i})
+                            wp = i
                     pending = []
                     continue
                 if isinstance(c, str):
-                    if c.startswith("[") and "## 本次唤醒" in c:
+                    if "## 本次唤醒" in c and wp is None:   # wake 1's prompt starts with the opening text, not "["
                         meta = meta_of(c)
                         mm = {"role": "user", "content": c, "_wake_prompt": True}
                         i = add(mm)
                         seg["wake_starts"].append({"wake": wake, "msg": i})
+                        wp = i
                     else:
                         mm = {"role": "user", "content": c}
                         add(mm)
@@ -116,6 +120,12 @@ for run in sys.argv[1:]:
                     elif b.get("type") == "tool_use":
                         add({"role": "assistant", "content": "",
                              "tool_calls": [{"type": "function", "function": {"name": b["name"], "arguments": b.get("input") or {}}}]})
+        if ALL:
+            if wp is not None:
+                tm = re.search(r"当前时间：(\S+ \S+) UTC", seg["messages"][wp]["content"])
+                seg["items"].append({"wake": wake, "kind": "wake_reply", "msg": wp, "sent": "",
+                                     "meta": {**(meta or {}), "time": tm.group(1) if tm else None}})
+            continue
         # read points of this wake (message indices refer to the current segment)
         tg, ct, starts = [], [], set()
         for i, txt in texts:

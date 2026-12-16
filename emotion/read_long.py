@@ -118,7 +118,12 @@ for r in rows:
         sp = span[it["msg"]]
         if sp is None:
             continue
-        if it["kind"] == "reply_start":
+        if it["kind"] == "wake_reply":          # msg = the wake prompt; read the header token of the reply after it
+            h0 = text.find("<|im_start|>assistant", sp[1])
+            if h0 < 0 or text.find("<|im_start|>", sp[1]) != h0:
+                continue
+            t0 = t1 = tok_at(text.find("\n", h0))
+        elif it["kind"] == "reply_start":
             h0 = text.rfind("<|im_start|>assistant", 0, sp[0])
             nl = text.find("\n", h0)
             t0 = t1 = tok_at(nl)
