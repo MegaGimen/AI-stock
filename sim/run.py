@@ -384,14 +384,21 @@ class Run:
         key = self.market_key()
         d = VIEW_CACHE / key / "h1"
         f, fo = d / f"{s}.csv", d / f"{s}.off.npy"
+        cfg = self.state["cfg"]
+        end = cfg.get("end") or str(pd.Timestamp(cfg["t0"]) + pd.Timedelta(days=400))
+        h_end = self.k_of(end) // 60 + 48
         with _keylock(key + "/h1/" + s):
+            if fo.exists():
+                # the cache is shared by every run on this market; a run with an earlier end may have built it
+                # shorter than this run needs. Rebuilding is safe: indicators are causal, so existing hours' lines
+                # come out byte-identical.
+                meta = np.load(fo)
+                if int(meta[0]) + len(meta) - 2 < h_end - 1:
+                    fo.unlink()
             if not fo.exists():
                 d.mkdir(parents=True, exist_ok=True)
                 h_view = max(hl, self.k_of(self.state["cfg"]["t0"]) // 60 - VIEW_1H_DAYS * 24)
                 warm0 = max(h_view - hl - 200, 0)
-                cfg = self.state["cfg"]
-                end = cfg.get("end") or str(pd.Timestamp(cfg["t0"]) + pd.Timedelta(days=400))
-                h_end = self.k_of(end) // 60 + 48
                 hf = frame(self.mkt.hourly(h_end), i, hl, h_end, self.t0_ns)
                 df = add_indicators(hf.iloc[warm0:]).loc[self.time_of(h_view * 60):]
                 tmp = f.with_suffix(".tmp")

@@ -9,6 +9,7 @@ With --cooldown S the queue never gives up on its own: a quota-like failure (429
 for S seconds, any other failure cools only that run for S seconds; a run is dropped only after --max-stale
 consecutive failures, or for disk-budget stops (waiting does not fix those)."""
 import argparse
+import os
 import re
 import json
 import shutil
@@ -49,6 +50,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--disk-budget-gb", type=float, default=10.0)
     ap.add_argument("--cooldown", type=int, default=0, help="seconds to wait after a failed wake instead of dropping")
+    ap.add_argument("--hold-file", default=None, help="while this file exists start no new wakes; running ones finish, "
+                    "then <hold-file>.idle is written (used to hand the GPU to another job between wakes)")
     ap.add_argument("--max-stale", type=int, default=24, help="with --cooldown: drop a run after this many failures in a row")
     a = ap.parse_args()
 
@@ -83,9 +86,18 @@ def main():
                 usage["gb"], usage["t"] = dir_bytes(ROOT / "runs") / 1e9, time.time()
             return usage["gb"]
 
+    def held():
+        return bool(a.hold_file) and os.path.exists(a.hold_file)
+
     def pick():
         if stopping.is_set():
             return None
+        if held():
+            if not active:
+                open(a.hold_file + ".idle", "w").write(time.strftime("%F %T"))
+            return None
+        if a.hold_file and os.path.exists(a.hold_file + ".idle"):
+            os.remove(a.hold_file + ".idle")
         now = time.time()
         if now < pause["until"]:
             return None
@@ -101,7 +113,7 @@ def main():
             with cond:
                 name = pick()
                 if name is None:
-                    if not active and not (a.cooldown and waiting() and not stopping.is_set()):
+                    if not active and not ((a.cooldown or held()) and waiting() and not stopping.is_set()):
                         cond.notify_all()
                         return
                     cond.wait(5)
