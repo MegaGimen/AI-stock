@@ -30,6 +30,9 @@ from names import generate as generate_names  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_BIN = Path("/root/.local/share/claude/versions/2.1.341")
 ENV_FILE = ROOT / ".env"
+# provider "local": open model served by vLLM on a rented GPU, reached through an SSH tunnel on the Docker bridge
+# (tools/gpu_tunnel.sh). context_window = vLLM --max-model-len; Claude Code compacts the session before it.
+LOCAL_DEFAULT = {"context_window": 131072, "max_output_tokens": 16384}
 AGENT_UID = 976
 PLACEHOLDER_TOKEN = "sk-ant-oat01-placeholder-not-a-real-token"
 VIEW_1H_DAYS = 365
@@ -210,6 +213,8 @@ class Run:
             cfg["reflect"] = True
         if provider != "anthropic":
             cfg["provider"] = provider
+        if provider == "local":  # our own vLLM server; Claude Code must be told its context window
+            cfg["local"] = dict(LOCAL_DEFAULT)
         if every_hours != 24:
             if wake_mode != "daily" or 24 % every_hours:
                 raise SystemExit("--every-hours needs --wake-mode daily and must divide 24")
@@ -523,8 +528,11 @@ class Run:
         if subprocess.run(["iptables", "-C", *rule], capture_output=True).returncode:
             subprocess.check_call(["iptables", "-I", *rule])
         if subprocess.run(["docker", "inspect", self.proxy], capture_output=True).returncode:
+            local = self.state["cfg"].get("provider") == "local"  # needs no credential: no .env
             subprocess.check_call(["docker", "run", "-d", "--name", self.proxy, "--network", self.net,
-                                   "--env-file", str(ENV_FILE), "-v", f"{self.plogs}:/logs",
+                                   *([] if local else ["--env-file", str(ENV_FILE)]),
+                                   *(["--add-host", "host.docker.internal:host-gateway"] if local else []),
+                                   "-v", f"{self.plogs}:/logs",
                                    *self.provider_env(),
                                    "aistock-proxy"], stdout=subprocess.DEVNULL)
             subprocess.check_call(["docker", "network", "connect", "bridge", self.proxy])
@@ -534,7 +542,10 @@ class Run:
         cfg = self.state["cfg"]
         if cfg.get("provider", "anthropic") == "anthropic":
             return []
-        return ["-e", f"PROVIDER={cfg['provider']}", "-e", f"PROVIDER_MODEL={cfg['model']}"]
+        env = ["-e", f"PROVIDER={cfg['provider']}", "-e", f"PROVIDER_MODEL={cfg['model']}"]
+        if cfg["provider"] == "local":  # keep every request and response for offline activation replay
+            env += ["-e", "FULL_LOG=1"]
+        return env
 
     def agent_auth_env(self):
         """Placeholder credentials and model pins for the agent container; the proxy holds the real key."""
@@ -544,7 +555,18 @@ class Run:
         m = cfg["model"]
         return ["-e", "ANTHROPIC_AUTH_TOKEN=placeholder-not-a-real-key", "-e", f"ANTHROPIC_MODEL={m}",
                 "-e", f"ANTHROPIC_DEFAULT_HAIKU_MODEL={m}", "-e", f"ANTHROPIC_DEFAULT_SONNET_MODEL={m}",
-                "-e", f"ANTHROPIC_DEFAULT_OPUS_MODEL={m}", "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={m}"]
+                "-e", f"ANTHROPIC_DEFAULT_OPUS_MODEL={m}", "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={m}",
+                *self.local_env()]
+
+    def local_env(self):
+        """Context window and output cap for a local model Claude Code does not know."""
+        lc = self.state["cfg"].get("local")
+        if not lc:
+            return []
+        # Claude Code subtracts its own output reserve and a buffer from this window before compacting (the first
+        # Qwen test compacted at ~85k when the output cap was also subtracted here), so pass the full window.
+        return ["-e", f"CLAUDE_CODE_AUTO_COMPACT_WINDOW={lc['context_window']}",
+                "-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={lc['max_output_tokens']}"]
 
     def down(self):
         subprocess.run(["docker", "rm", "-f", self.proxy], capture_output=True)
@@ -1362,8 +1384,9 @@ def main():
     ap.add_argument("--end", default=None, help="optional simulated end time; default: open-ended")
     ap.add_argument("--cash", type=float, default=2279.77)
     ap.add_argument("--model", default="claude-opus-5-5")
-    ap.add_argument("--provider", choices=["anthropic", "ark"], default="anthropic",
-                    help="ark: Volcengine Ark Coding Plan (Doubao etc.) through Claude Code; key ARK_API_KEY in .env")
+    ap.add_argument("--provider", choices=["anthropic", "ark", "local"], default="anthropic",
+                    help="ark: Volcengine Ark Coding Plan (Doubao etc.) through Claude Code; key ARK_API_KEY in .env. "
+                         "local: our vLLM server through the SSH tunnel (tools/gpu_tunnel.sh); --model = served name")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--max-wakes", type=int, default=10**9)
     ap.add_argument("--timeout", type=int, default=1800)
