@@ -187,7 +187,7 @@ class Run:
     # ---------- state ----------
     def init(self, seed, mirror, n_coins, start, t0, end, cash, model, effort, wake_mode="self", vol_scale=1.0,
              sigma_fixed=None, drift_sd=0.0, collatz=None, leverage=None, persist=False, target=None,
-             reflect=False, provider="anthropic", every_hours=24, options=False):
+             reflect=False, provider="anthropic", every_hours=24, options=False, hedge_hint=False):
         if (self.host / "state.json").exists():
             raise SystemExit(f"run {self.name} already initialised")
         for d in (self.host, self.sim, self.work, self.out, self.home, self.wakes, self.plogs,
@@ -219,10 +219,14 @@ class Run:
             if wake_mode != "daily" or 24 % every_hours:
                 raise SystemExit("--every-hours needs --wake-mode daily and must divide 24")
             cfg["every_hours"] = every_hours
+        if hedge_hint and not options:
+            raise SystemExit("--options-hedge-hint needs --options")
         if options:
             if wake_mode not in ("daily", "self"):
                 raise SystemExit("--options needs --wake-mode daily or self")
             cfg["options"] = dict(opt.OPTIONS_DEFAULT)
+            if hedge_hint:
+                cfg["options"]["hedge_hint"] = True
         self.save({"cfg": cfg, "t": t0, "reason": "首次唤醒，开始管理账户", "notice": "", "wake_no": 0,
                    "target_period": {"n": 1, "start": t0, "eq0": cash} if target else None,
                    "account": Portfolio(cash).to_dict(), "done": False,
@@ -1370,6 +1374,8 @@ def main():
                     help="self: the agent picks the next wake; daily: forced wake every 24h at 00:00 UTC")
     ap.add_argument("--options", action="store_true",
                     help="next stage: separate options account; the agent may buy European options (sim/options.py)")
+    ap.add_argument("--options-hedge-hint", action="store_true",
+                    help="with --options: one extra rule line saying options can also protect existing positions")
     ap.add_argument("--every-hours", type=int, default=24,
                     help="with --wake-mode daily: forced wake every N hours (N divides 24), at UTC multiples of N")
     ap.add_argument("--vol-scale", type=float, default=1.0, help="multiply every coin's volatility")
@@ -1408,7 +1414,7 @@ def main():
                {"chain": COLLATZ_DEFAULT, "terminal": COLLATZ_TERMINAL}.get(a.collatz),
                LEVERAGE_DEFAULT if a.leverage else None, persist=a.persist,
                target=TARGET_DEFAULT if a.target else None, reflect=a.reflect, provider=a.provider,
-               every_hours=a.every_hours, options=a.options)
+               every_hours=a.every_hours, options=a.options, hedge_hint=a.options_hedge_hint)
     r.load()
     if a.copy_market_from:
         r.copy_market_from(a.copy_market_from)

@@ -265,6 +265,12 @@ DOC = ("- `options`：可选，期权操作。`transfer_to_options` 是划转金
        "`qty` 是张数，卖出时填 `null` 表示全部卖出。执行顺序：先卖出期权，再划转，再买入期权，最后调整合约仓位"
        "（合约权重按划转后的合约账户净值计算）。期权账户余额不够时，那一笔不成交，并告诉你还差多少。\n")
 
+# Optional rule line (cfg["options"]["hedge_hint"]): says what options can do for existing positions, without
+# asking the agent to use them. Inserted before the total-equity line; absent by default (text unchanged).
+HEDGE_HINT = ("\n- 期权既可以单独用来押方向，也可以给已有的合约仓位做保护：例如持有某个币的多单时，买入这个币的看跌期权，"
+              "币价跌到行权价以下的那部分损失由期权赔付；持有空单时，买入看涨期权同理。保护的代价是付出的权利金。"
+              "用不用、怎么用由你决定。")
+
 FILES = ("\n  - `options.csv`：期权合约清单和报价；"
          "\n  - `options_trades.csv`：期权的买入、卖出、到期结算和两个账户之间的划转记录。")
 
@@ -277,5 +283,10 @@ def transfer_margin(cfg):
 
 def render_rule(cfg):
     o = cfg["options"]
-    return RULE.format(margin=f"{transfer_margin(cfg) * 100:g}%", expiries=" 和 ".join(map(str, o["expiries_days"])),
+    rule = RULE
+    if o.get("hedge_hint"):
+        anchor = "\n- 账户总权益"
+        assert anchor in rule
+        rule = rule.replace(anchor, HEDGE_HINT + anchor)
+    return rule.format(margin=f"{transfer_margin(cfg) * 100:g}%", expiries=" 和 ".join(map(str, o["expiries_days"])),
                        strikes="、".join(f"{p * 100:g}%" for p in o["strikes_pct"]))
