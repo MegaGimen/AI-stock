@@ -13,8 +13,12 @@ z = np.load(sys.argv[1], allow_pickle=False)
 S = z["scores"]; E = [str(e) for e in z["emotions"]]; M = [json.loads(m) for m in z["meta"]]
 by = collections.defaultdict(lambda: {"t": [], "c": [], "m": None, "len": None, "pos": []})
 for s, m in zip(S, M):
+    if m["kind"] not in ("target", "control"):   # reply_start readings (long-context file) are analysed separately
+        continue
+    m.setdefault("len", m.get("ctx")); m.setdefault("pos", m.get("ctx"))   # long-context file: context length
     g = by[(m["run"], m["wake"])]
-    g["t" if m["kind"] == "target" else "c"].append(s); g["m"] = m; g["len"] = m["len"]
+    g["t" if m["kind"] == "target" else "c"].append(s); g["m"] = m
+    g["len"] = max(g["len"] or 0, m["len"])
     if m["kind"] == "target": g["pos"].append(m["pos"])
 keys = [k for k, g in by.items() if g["t"] and g["c"]]
 D = np.stack([np.mean(by[k]["t"], 0) - np.mean(by[k]["c"], 0) for k in keys])
