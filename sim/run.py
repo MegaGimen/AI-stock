@@ -566,7 +566,10 @@ class Run:
         # Claude Code subtracts its own output reserve and a buffer from this window before compacting (the first
         # Qwen test compacted at ~85k when the output cap was also subtracted here), so pass the full window.
         return ["-e", f"CLAUDE_CODE_AUTO_COMPACT_WINDOW={lc['context_window']}",
-                "-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={lc['max_output_tokens']}"]
+                "-e", f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={lc['max_output_tokens']}",
+                # ToolSearch results carry tool_reference blocks that vLLM's Anthropic endpoint rejects (400); with
+                # tool search off every tool is offered up front.
+                "-e", "ENABLE_TOOL_SEARCH=false"]
 
     def down(self):
         subprocess.run(["docker", "rm", "-f", self.proxy], capture_output=True)
