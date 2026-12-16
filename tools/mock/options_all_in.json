@@ -1,0 +1,3 @@
+[{"options": {"transfer_to_options": 999999}, "targets": null, "note": "all to options"},
+ {"targets": {"TRE": 0.5}, "note": "futures empty, try to trade"},
+ {"options": {"transfer_to_options": -1000}, "targets": {"TRE": 1.0}, "note": "back"}]

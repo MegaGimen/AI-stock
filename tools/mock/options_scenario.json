@@ -1,0 +1,10 @@
+[
+ {"_auto": {"symbol": "TRE", "type": "put", "pct": 1.0, "days": 7},
+  "options": {"transfer_to_options": 300,
+              "buy": [{"code": "AUTO", "usd": 2000}, {"code": "NOPE-20270101-C-1", "qty": 5},
+                      {"code": "AUTO", "usd": 200000}]},
+  "targets": {"TRE": 0.5}, "note": "w1"},
+ {"_sellhalf": true, "options": {"transfer_to_options": -50, "buy": []}, "targets": null, "note": "w2"},
+ {"_auto": {"symbol": "TRE", "type": "call", "pct": 1.1, "days": 30},
+  "options": {"transfer_to_options": 5000, "buy": [{"code": "AUTO", "usd": 3000}]}, "targets": {"TRE": 0}, "note": "w3"}
+]

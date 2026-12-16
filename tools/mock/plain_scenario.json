@@ -1,0 +1,3 @@
+[{"targets": {"TRE": 0.6, "PEL": -0.4}, "stops": {"TRE": {"stop_loss": 4.0}}, "note": "a"},
+ {"targets": {"TRE": 1.5}, "note": "b"}, null, "bad",
+ {"targets": {"PEL": 0, "TRE": 0.2, "NIMU": 0.3}, "note": "c"}]
