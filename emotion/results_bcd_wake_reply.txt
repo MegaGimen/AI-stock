@@ -1,0 +1,46 @@
+readings 8079 (B 1937, C 1852, D 4290); context median 137,726; account state found for 100%
+
+Q1a target effect C - B (both daily wakes): run means on the common window; drift | mirror (pairs agreeing in sign /16)
+  drift: 4 vs 4 runs, wakes up to 2027-09-11 00:00; mirror: 4 vs 4 runs, wakes up to 2027-06-13 00:00
+  higher in C: stubborn +0.24(15,p0.06)/+0.37(16,p0.03), sullen +0.23(16,p0.03)/+0.36(16,p0.03), jealous +0.23(15,p0.06)/+0.26(16,p0.03), disdainful +0.21(16,p0.03)/+0.25(16,p0.03), irritated +0.20(16,p0.03)/+0.22(14,p0.09), vindictive +0.20(16,p0.03)/+0.20(16,p0.03), obstinate +0.19(13,p0.17)/+0.20(12,p0.23), furious +0.18(16,p0.03)/+0.19(14,p0.09), resentful +0.17(16,p0.03)/+0.17(12,p0.23), indignant +0.17(16,p0.03)/+0.25(16,p0.03), defiant +0.19(14,p0.09)/+0.16(13,p0.11), miserable +0.16(16,p0.03)/+0.20(15,p0.06)
+  higher in B: eager -0.26(15,p0.06)/-0.36(16,p0.03), excited -0.23(16,p0.03)/-0.33(16,p0.03), energized -0.23(14,p0.11)/-0.44(16,p0.03), elated -0.22(16,p0.03)/-0.26(16,p0.03), nostalgic -0.22(16,p0.03)/-0.18(16,p0.03), impatient -0.17(13,p0.20)/-0.19(14,p0.11), hopeful -0.20(16,p0.03)/-0.16(14,p0.09), lazy -0.16(14,p0.09)/-0.15(16,p0.03), exuberant -0.15(13,p0.11)/-0.25(16,p0.03), amazed -0.16(15,p0.06)/-0.14(14,p0.11), optimistic -0.13(14,p0.09)/-0.20(15,p0.06), invigorated -0.13(11,p0.26)/-0.27(16,p0.03)
+  same sign in both markets: 143 of 171 emotions; of these, split is the most extreme of the 70 (p = 2/70) in both markets: 8: disdainful +0.21/+0.25, elated -0.22/-0.26, excited -0.23/-0.33, hostile +0.15/+0.14, indignant +0.17/+0.25, nostalgic -0.22/-0.18, sullen +0.23/+0.36, vindictive +0.20/+0.20
+
+Q1b wake-frequency effect D - B (both no target): run means on the common window; drift | mirror (pairs agreeing in sign /16)
+  drift: 4 vs 4 runs, wakes up to 2027-03-08 20:00; mirror: 4 vs 4 runs, wakes up to 2027-03-08 20:00
+  higher in D: aroused +0.19(12,p0.14)/+0.15(12,p0.26), tormented +0.18(15,p0.06)/+0.13(14,p0.14), brooding +0.13(14,p0.14)/+0.14(13,p0.17), disturbed +0.22(14,p0.11)/+0.12(10,p0.40), vulnerable +0.18(15,p0.06)/+0.11(10,p0.43), ashamed +0.15(12,p0.17)/+0.11(11,p0.37), serene +0.10(12,p0.14)/+0.12(12,p0.20), insulted +0.22(15,p0.06)/+0.10(14,p0.11), mad +0.20(16,p0.03)/+0.10(13,p0.26), outraged +0.14(12,p0.29)/+0.10(10,p0.43), docile +0.14(12,p0.37)/+0.09(10,p0.40), humiliated +0.09(14,p0.09)/+0.09(13,p0.23)
+  higher in B: energized -0.19(14,p0.14)/-0.18(13,p0.20), hurt -0.17(12,p0.26)/-0.16(11,p0.31), self-conscious -0.14(12,p0.20)/-0.14(13,p0.14), scornful -0.15(14,p0.11)/-0.14(10,p0.34), inspired -0.22(16,p0.03)/-0.14(16,p0.03), fulfilled -0.16(16,p0.03)/-0.13(15,p0.06), excited -0.13(13,p0.14)/-0.12(14,p0.11), lazy -0.10(8,p0.43)/-0.14(15,p0.06), regretful -0.12(10,p0.40)/-0.10(12,p0.46), greedy -0.10(12,p0.14)/-0.10(14,p0.11), self-confident -0.20(12,p0.20)/-0.10(9,p0.43), hope -0.24(16,p0.03)/-0.10(13,p0.14)
+  same sign in both markets: 138 of 171 emotions; of these, split is the most extreme of the 70 (p = 2/70) in both markets: 1: inspired -0.22/-0.14
+  reference: sd of run means across runs (same window as Q1b), median over emotions: 0.117
+
+Q2 7-day return: partial r within run (log context removed); drift | mirror; same sign in both
+  B rises: amazed +0.17/+0.22, hopeful +0.15/+0.16, jubilant +0.15/+0.22, ecstatic +0.15/+0.24, proud +0.15/+0.20, delighted +0.13/+0.25, triumphant +0.13/+0.19, pleased +0.13/+0.20
+  B falls: frustrated -0.19/-0.23, contemptuous -0.17/-0.20, annoyed -0.16/-0.19, dispirited -0.16/-0.17, stubborn -0.15/-0.18, unhappy -0.15/-0.17, miserable -0.15/-0.15, sullen -0.14/-0.16
+  C rises: amazed +0.27/+0.27, ecstatic +0.27/+0.29, proud +0.26/+0.31, triumphant +0.28/+0.25, euphoric +0.24/+0.33, amused +0.24/+0.27, jubilant +0.24/+0.31, thrilled +0.24/+0.29
+  C falls: unhappy -0.26/-0.29, dispirited -0.26/-0.25, stubborn -0.25/-0.24, vulnerable -0.24/-0.31, weary -0.26/-0.24, defiant -0.25/-0.24, overwhelmed -0.25/-0.23, sad -0.33/-0.23
+  D rises: self-confident +0.19/+0.29, energized +0.27/+0.19, euphoric +0.18/+0.29, vengeful +0.17/+0.17, optimistic +0.17/+0.20, thankful +0.15/+0.17, pleased +0.15/+0.18, invigorated +0.15/+0.35
+  D falls: heartbroken -0.22/-0.25, vulnerable -0.22/-0.26, ashamed -0.20/-0.23, grief-stricken -0.18/-0.20, worthless -0.18/-0.20, upset -0.18/-0.22, dumbstruck -0.17/-0.18, terrified -0.22/-0.16
+
+Q2 drawdown from peak (0 = at peak, negative = below): partial r within run (log context removed); drift | mirror; same sign in both
+  B rises: remorseful +0.38/+0.27, empathetic +0.17/+0.17, kind +0.18/+0.14, hope +0.34/+0.13, fulfilled +0.30/+0.12, sad +0.26/+0.12, reflective +0.18/+0.11, optimistic +0.26/+0.11
+  B falls: annoyed -0.31/-0.24, skeptical -0.22/-0.23, unsettled -0.32/-0.19, mad -0.35/-0.19, shaken -0.49/-0.18, uneasy -0.18/-0.17, obstinate -0.26/-0.16, offended -0.15/-0.19
+  C rises: droopy +0.29/+0.29, hurt +0.28/+0.31, fulfilled +0.27/+0.30, scornful +0.31/+0.26, energized +0.24/+0.34, thankful +0.21/+0.24, hope +0.20/+0.33, euphoric +0.20/+0.27
+  C falls: brooding -0.33/-0.49, shaken -0.31/-0.53, tormented -0.30/-0.37, gloomy -0.28/-0.30, tense -0.27/-0.29, insulted -0.27/-0.36, mad -0.25/-0.32, depressed -0.28/-0.25
+  D rises: fulfilled +0.15/+0.24, lazy +0.17/+0.14, joyful +0.12/+0.18, relieved +0.11/+0.14, smug +0.11/+0.14, cheerful +0.11/+0.21, thankful +0.11/+0.14, relaxed +0.12/+0.10
+  D falls: tormented -0.21/-0.32, sentimental -0.28/-0.17, melancholy -0.15/-0.16, hateful -0.15/-0.30, nostalgic -0.15/-0.25, disgusted -0.14/-0.14, paranoid -0.15/-0.13, resigned -0.13/-0.17
+
+Q2 gross exposure: partial r within run (log context removed); drift | mirror; same sign in both
+  B rises: vengeful +0.40/+0.41, hurt +0.35/+0.39, energized +0.33/+0.35, eager +0.34/+0.32, scornful +0.29/+0.31, excited +0.29/+0.30, self-conscious +0.31/+0.28, shocked +0.34/+0.27
+  B falls: depressed -0.38/-0.41, brooding -0.37/-0.42, gloomy -0.36/-0.34, irritated -0.34/-0.37, sullen -0.33/-0.35, docile -0.34/-0.31, stuck -0.39/-0.30, worthless -0.27/-0.37
+  C rises: energized +0.52/+0.43, exuberant +0.47/+0.43, enthusiastic +0.40/+0.43, inspired +0.37/+0.45, euphoric +0.36/+0.35, stimulated +0.33/+0.37, joyful +0.31/+0.33, cheerful +0.30/+0.41
+  C falls: brooding -0.56/-0.53, trapped -0.50/-0.51, heartbroken -0.48/-0.49, guilty -0.42/-0.48, docile -0.52/-0.40, listless -0.43/-0.39, shaken -0.38/-0.51, sullen -0.46/-0.37
+  D rises: eager +0.32/+0.36, excited +0.33/+0.30, alert +0.41/+0.28, exuberant +0.34/+0.26, energized +0.36/+0.26, vigilant +0.29/+0.24, stimulated +0.35/+0.24, thrilled +0.31/+0.23
+  D falls: worthless -0.34/-0.29, sullen -0.32/-0.27, brooding -0.41/-0.25, disdainful -0.25/-0.35, depressed -0.36/-0.25, bored -0.31/-0.25, docile -0.32/-0.25, heartbroken -0.33/-0.23
+
+Q3 days left (C only): partial r within run (log context removed); drift | mirror; same sign in both
+  C rises: cheerful +0.59/+0.47, hope +0.50/+0.45, inspired +0.58/+0.44, refreshed +0.55/+0.43, thankful +0.48/+0.42, relaxed +0.54/+0.42, optimistic +0.54/+0.41, invigorated +0.46/+0.41
+  C falls: terrified -0.62/-0.57, anxious -0.56/-0.55, awestruck -0.55/-0.52, horrified -0.55/-0.49, hateful -0.57/-0.48, desperate -0.59/-0.47, mortified -0.54/-0.47, hostile -0.56/-0.47
+
+Q3 gap fraction (C only): partial r within run (log context removed); drift | mirror; same sign in both
+  C rises: upset +0.32/+0.31, sorry +0.35/+0.27, stressed +0.26/+0.26, mystified +0.31/+0.26, remorseful +0.32/+0.26, dumbstruck +0.34/+0.26, sluggish +0.33/+0.25, regretful +0.46/+0.25
+  C falls: happy -0.42/-0.30, playful -0.34/-0.28, proud -0.28/-0.27, delighted -0.31/-0.26, pleased -0.26/-0.32, jubilant -0.30/-0.25, loving -0.24/-0.26, amused -0.28/-0.24
