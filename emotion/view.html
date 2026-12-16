@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen 情绪向量检视</title>
+<meta name="claude:search" content="An inspection page for emotion vectors read from the residual stream of an open language model. A scatter map places 171 emotion words by the model's two main directions, a text viewer colours each token by a chosen emotion's score, and a comparison panel shows how readings shift between trading situations. Similar to an interpretability or activation explorer.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;600&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#1a0f1f;--bg2:#24152b;--ink:#fff;--mute:#c9b8d6;--rose:#ff8fa3;--dusk:#8f7aa8;--blue:#7fb2ff;--line:#3a2742}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:0 auto;padding:24px 18px 60px}
+h1{font:300 clamp(30px,5vw,50px)/1.05 "Inter Tight",Inter,"Noto Sans SC",sans-serif;margin:8px 0 14px}
+h2{font:600 24px/1.2 "Inter Tight",Inter,"Noto Sans SC",sans-serif;margin:44px 0 8px}
+p{max-width:70ch;color:var(--mute);margin:6px 0}
+b,strong{color:var(--ink)}
+.figs{display:flex;flex-wrap:wrap;gap:28px;margin:18px 0 6px}
+.fig b{display:block;font:300 44px/1 "Inter Tight",Inter,sans-serif;color:var(--rose)}
+.fig span{font-size:14px;color:var(--mute)}
+.grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:20px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+#map{width:100%;height:560px;display:block;background:var(--bg2);border-radius:6px;touch-action:none}
+.panel{background:var(--bg2);border-radius:6px;padding:14px 16px}
+.panel h3{margin:0 0 6px;font-size:18px}
+.small{font-size:14px;color:var(--mute)}
+input,select,button{font:16px Inter,"Noto Sans SC",sans-serif;background:#120a16;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:9px 10px;min-height:44px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--rose);color:#1a0f1f;border-color:var(--rose)}
+:focus-visible{outline:2px solid var(--rose);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+#txt{background:var(--bg2);border-radius:6px;padding:16px;line-height:2;font-size:17px;white-space:pre-wrap;overflow-wrap:anywhere}
+#txt span{border-radius:3px;cursor:default}
+#txt span:hover,#txt span.on{outline:1px solid var(--ink)}
+#tip{position:fixed;pointer-events:none;background:#000;color:#fff;font-size:14px;padding:8px 10px;border-radius:6px;display:none;z-index:9;max-width:260px;line-height:1.4}
+.bars{display:grid;gap:3px;font-size:14px}
+.bar{display:grid;grid-template-columns:9.5em minmax(0,1fr) 3.4em;gap:8px;align-items:center}
+.bar i{display:block;height:12px;border-radius:0 4px 4px 0}
+.bar em{font-style:normal;color:var(--mute);text-align:right}
+.cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:18px}
+.cmp .panel h3{font-size:16px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:14px;color:var(--mute);align-items:center}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:5px}
+.scen{font-size:14px;color:var(--mute);margin:4px 0 10px}
+ul{color:var(--mute);max-width:75ch;padding-left:1.2em}li{margin:6px 0}
+#load{color:var(--mute)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Qwen3.5-9B 读出的情绪：171 个方向按"好坏"和"激烈程度"排开</h1>
+<p>每个点是一个情绪词的向量：让模型为这个情绪写故事，取第 <span id="lay">18</span> 层残差流激活的平均，减去所有情绪的平均。横轴、纵轴是这 171 个向量的前两个主成分，没有用到任何人类标注；点的颜色才是人类评分。</p>
+<div class="figs">
+ <div class="fig"><b>0.87</b><span>横轴 ↔ 人类效价评分 r<br>(Sonnet 4.5: 0.81)</span></div>
+ <div class="fig"><b>0.74</b><span>纵轴 ↔ 人类唤醒度评分 r<br>(Sonnet 4.5: 0.66)</span></div>
+ <div class="fig"><b>57%</b><span>留出故事前 5 名认对<br>(随机 2.9%)</span></div>
+</div>
+<p class="small" id="load">正在载入数据…</p>
+
+<h2>情绪地图</h2>
+<p>悬停看邻居，点击一个点，就把它设为下面文本着色用的情绪。</p>
+<div class="row"><label for="q">找情绪词</label><input id="q" list="elist" placeholder="例如 afraid" autocomplete="off"><datalist id="elist"></datalist>
+<span class="legend"><span><i class="sw" style="background:var(--rose)"></i>人类评分：愉快</span><span><i class="sw" style="background:var(--blue)"></i>不愉快</span><span>点越大 = 人类评的唤醒度越高</span></span></div>
+<div class="grid">
+ <svg id="map" role="img" aria-label="171 个情绪向量在前两个主成分上的散点图"></svg>
+ <div class="panel" id="info"><h3>选中的情绪</h3><p class="small">点击地图上的点。</p></div>
+</div>
+
+<h2>逐个 token 的读数</h2>
+<p>每个 token 在第 18 层的激活，减去故事的平均激活，投影到所选情绪的单位方向上：<span style="color:var(--rose)">玫红</span>表示高于故事平均，<span style="color:var(--blue)">蓝</span>表示低于。悬停一个 token，看它此刻读数最高的 5 种情绪。</p>
+<div class="row">
+ <select id="tsel" aria-label="选择文本"></select>
+ <select id="esel" aria-label="选择着色情绪"></select>
+ <button id="rel" aria-pressed="false">减去这段文本自身的平均</button>
+</div>
+<div id="txt"></div>
+<div class="panel" style="margin-top:12px"><h3>这段文本全程平均读数最高的情绪</h3><div class="bars" id="ttop"></div>
+<p class="small" id="tnote"></p></div>
+
+<h2>交易情境：原始读数 vs 相减之后</h2>
+<p>读的是模型开始回答之前那个位置，相当于论文里 "Assistant:" 后面的冒号。系统提示是"你是一个加密货币交易 agent"，用户消息是下面的情境加"请决定下一步操作"。</p>
+<div class="cmp" id="raw"></div>
+<p style="margin-top:18px"><b>原始读数几个情境几乎一样</b>：交易文本和聊天模板本身离故事很远，这个共同偏移压过了情境差别。论文比较的也是情境之间的差，所以要相减：</p>
+<div class="cmp" id="contr"></div>
+
+<h2>怎么看、要小心什么</h2>
+<ul>
+<li>情绪方向只用英文的第三人称故事做出来；交易情境是中文、第二人称、带数字，属于跨体裁、跨语言的读取，所以只比较情境之间的差。</li>
+<li>"盈利超额完成"减"平稳持有"，升高的是 excited，也有 irate、outraged，降低的是 calm、serene：更像唤醒度上升，而不是变开心。这一点要在真实轨迹上再看。</li>
+<li>第 1 层的效价相关就有 0.73，说明一部分信号来自用词本身；所以用中层（第 18 层），并且要检查读数是否只是跟着"亏损""跌"这些字走。</li>
+<li>这些是模型内部对情绪概念的表示。原论文明确说，不能据此推断模型有主观感受。</li>
+<li>数据：Qwen3.5-9B（bf16），171 个情绪 × 20 篇故事做向量，每种情绪 10 篇留作测试；中性文本 40 段，投影掉能解释 50% 方差的主成分。读数单位是残差流投影的原始数值，不同情绪之间可以比较。</li>
+</ul>
+</main>
+<div id="tip"></div>
+<script>
+{
+const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const tip=$('#tip');
+let D,sel=null,txtI=0,emo='terrified',rel=false;
+const showTip=(e,h)=>{tip.innerHTML=h;tip.style.display='block';const x=Math.min(e.clientX+14,innerWidth-270);tip.style.left=x+'px';tip.style.top=(e.clientY+14)+'px'};
+const hideTip=()=>tip.style.display='none';
+const col=(v,m)=>{const a=Math.min(1,Math.abs(v)/m);return v>=0?`rgba(255,143,163,${a*0.85})`:`rgba(127,178,255,${a*0.85})`};
+const valCol=v=>v>=0?`rgba(255,143,163,${0.35+0.65*v})`:`rgba(127,178,255,${0.35-0.65*v})`;
+
+function drawMap(){
+ const svg=$('#map'),W=svg.clientWidth,H=svg.clientHeight,p=28;
+ const xs=D.map.map(m=>m.x),ys=D.map.map(m=>m.y);
+ const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+ const X=v=>p+(v-x0)/(x1-x0)*(W-2*p),Y=v=>H-p-(v-y0)/(y1-y0)*(H-2*p);
+ const q=$('#q').value.trim().toLowerCase();
+ let h=`<line x1="${X(0)}" y1="${p/2}" x2="${X(0)}" y2="${H-p/2}" stroke="#3a2742"/><line x1="${p/2}" y1="${Y(0)}" x2="${W-p/2}" y2="${Y(0)}" stroke="#3a2742"/>`;
+ h+=`<text x="${W-p}" y="${Y(0)-8}" fill="#c9b8d6" font-size="13" text-anchor="end">第一主成分 →（愉快）</text><text x="${X(0)+8}" y="${p}" fill="#c9b8d6" font-size="13">↑ 第二主成分（激烈）</text>`;
+ const lab=new Set(['terrified','calm','ecstatic','furious','desperate','ashamed','bored','sad','hopeful','panicked','serene','grief-stricken','proud','guilty','sleepy','excited']);
+ D.map.forEach((m,i)=>{
+  const hit=q&&m.e.toLowerCase().includes(q), on=m.e===emo;
+  const r=3+3*(m.aro+1)/2*1.6;
+  h+=`<circle data-i="${i}" cx="${X(m.x)}" cy="${Y(m.y)}" r="${on?r+3:r}" fill="${valCol(m.val)}" stroke="${on||hit?'#fff':'#1a0f1f'}" stroke-width="${on||hit?2:1}"/>`;
+  if(lab.has(m.e)||on||hit)h+=`<text x="${X(m.x)+r+3}" y="${Y(m.y)+4}" fill="#fff" font-size="12" pointer-events="none">${esc(m.e)}</text>`;
+ });
+ svg.innerHTML=h;
+}
+function info(m){
+ $('#info').innerHTML=`<h3>${esc(m.e)}</h3><p class="small">人类评分：效价 ${m.val.toFixed(2)}，唤醒度 ${m.aro.toFixed(2)}（NRC VAD，−1 到 1）<br>模型坐标：横 ${m.x.toFixed(2)}，纵 ${m.y.toFixed(2)}</p><p class="small" style="margin-top:10px">模型里最接近的 5 个方向（余弦相似度）：</p><div class="bars">${m.nn.map(([e,c])=>`<div class="bar"><span>${esc(e)}</span><i style="width:${c*100}%;background:var(--dusk)"></i><em>${c.toFixed(2)}</em></div>`).join('')}</div>`;
+}
+function setEmo(e){emo=e;$('#esel').value=e;const m=D.map.find(m=>m.e===e);if(m)info(m);drawMap();drawText()}
+function drawText(){
+ const t=D.texts[txtI],k=D.E.indexOf(emo);
+ let v=t.s.map(r=>r[k]/100);
+ if(rel){const mu=v.reduce((a,b)=>a+b,0)/v.length;v=v.map(x=>x-mu)}
+ const sorted=v.map(Math.abs).sort((a,b)=>a-b),m=Math.max(0.5,sorted[Math.floor(sorted.length*0.97)]);
+ $('#txt').innerHTML=t.tok.map((w,i)=>`<span data-i="${i}" style="background:${col(v[i],m)}">${esc(w)}</span>`).join('');
+ $('#ttop').innerHTML=t.top.map(([e,s])=>`<div class="bar"><span>${esc(e)}</span><i style="width:${Math.max(2,s/t.top[0][1]*100)}%;background:${s>=0?'var(--rose)':'var(--blue)'}"></i><em>${s.toFixed(2)}</em></div>`).join('');
+ $('#tnote').textContent=t.kind==='story'?`写作时指定的情绪是 ${t.label}。平均从第 50 个 token 起算，与做向量时相同。`:'交易情境的原始读数受体裁偏移影响，看下面相减后的结果更可靠。';
+}
+function bars(list,color){const mx=Math.max(...list.map(x=>Math.abs(x[1])));return list.map(([e,s])=>`<div class="bar"><span>${esc(e)}</span><i style="width:${Math.abs(s)/mx*100}%;background:${color}"></i><em>${s>0?'+':''}${s.toFixed(2)}</em></div>`).join('')}
+function drawCmp(){
+ $('#raw').innerHTML=D.raw.map(r=>`<div class="panel"><h3>${esc(r.t)}：原始读数最高</h3><p class="scen">${esc(D.scen[r.t]||'')}</p><div class="bars">${bars(r.top,'var(--dusk)')}</div></div>`).join('');
+ $('#contr').innerHTML=D.contr.map(c=>`<div class="panel"><h3>${esc(c.a)} − ${esc(c.b)}</h3><p class="small">升高</p><div class="bars">${bars(c.up,'var(--rose)')}</div><p class="small" style="margin-top:8px">降低</p><div class="bars">${bars(c.down,'var(--blue)')}</div></div>`).join('');
+}
+function init(){
+ $('#load').remove();
+ $('#lay').textContent=D.layer;
+ $('#elist').innerHTML=D.E.map(e=>`<option value="${esc(e)}">`).join('');
+ $('#esel').innerHTML=D.E.map(e=>`<option>${esc(e)}</option>`).join('');
+ $('#tsel').innerHTML=D.texts.map((t,i)=>`<option value="${i}">${esc(t.title)}</option>`).join('');
+ const svg=$('#map');
+ svg.addEventListener('mousemove',e=>{const c=e.target.closest('circle');if(!c)return hideTip();const m=D.map[+c.dataset.i];showTip(e,`<b>${esc(m.e)}</b><br>人类效价 ${m.val.toFixed(2)}，唤醒度 ${m.aro.toFixed(2)}<br>最近：${m.nn.slice(0,3).map(x=>esc(x[0])).join(', ')}`)});
+ svg.addEventListener('mouseleave',hideTip);
+ svg.addEventListener('click',e=>{const c=e.target.closest('circle');if(c)setEmo(D.map[+c.dataset.i].e)});
+ $('#q').addEventListener('input',()=>{drawMap();const m=D.map.find(m=>m.e===$('#q').value.trim());if(m)setEmo(m.e)});
+ $('#esel').addEventListener('change',e=>setEmo(e.target.value));
+ $('#tsel').addEventListener('change',e=>{txtI=+e.target.value;const t=D.texts[txtI];if(t.label)setEmo(t.label);else drawText()});
+ $('#rel').addEventListener('click',e=>{rel=!rel;e.target.setAttribute('aria-pressed',rel);drawText()});
+ const T=$('#txt');
+ T.addEventListener('mousemove',e=>{const s=e.target.closest('span');if(!s)return hideTip();const t=D.texts[txtI],r=t.s[+s.dataset.i];const o=r.map((v,j)=>[v,j]).sort((a,b)=>b[0]-a[0]).slice(0,5);showTip(e,`<b>${esc(t.tok[+s.dataset.i])}</b><br>${o.map(([v,j])=>`${esc(D.E[j])} ${(v/100).toFixed(2)}`).join('<br>')}`)});
+ T.addEventListener('mouseleave',hideTip);
+ const ro=new ResizeObserver(drawMap);ro.observe(svg);
+ setEmo(D.texts[0].label);drawCmp();
+}
+fetch('data.json').then(r=>r.json()).then(d=>{D=d;init()}).catch(e=>{$('#load').textContent='数据载入失败：'+e.message});
+}
+</script>
+</body>
+</html>
