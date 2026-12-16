@@ -539,3 +539,29 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
   - 用 Qwen 读 Haiku 的轨迹，读到的是 Qwen 的理解，不是 Haiku 的状态，而且 Haiku 的思考在记录里是空的，所以放弃这条路，改为 Qwen 自己当 agent。
   - 生成时记录激活和事后重放在数学上等价，前提是按每次请求的原始 prompt 一字不差地重放，所以要在代理层记录每次请求。
   - 估计能同时跑 3 到 4 组（缓存约 3.4 GiB）。
+
+## E12：Qwen3.5-9B 交易实验，为读情绪向量做准备（2026-12-16 开跑）
+
+- **组**：qb-drift、qc-drift、qb-drift-opt、qc-drift-opt、qb-mirror、qc-mirror、qb-mirror-opt、qc-mirror-opt。
+  - 设置与 Haiku 的 b、c 组和 E11 的期权组相同：seed 1，漂移 0.3，σ 0.82，杠杆，保持会话，每天唤醒；c 组目标为每 30 天 +10%；镜像市场用 reflect；期权组的期权设置用 OPTIONS_DEFAULT。
+  - 时间范围 2026-12-09 → 2027-06-14。
+  - 用户决定：D 组不加期权，以免变量太多、不好定基线。
+- **模型**：Qwen3.5-9B（bf16 权重），vLLM 0.35.0，部署在 Clore 租的 RTX 3090（24 GB）上。启动脚本是远程机器上的 /root/serve.sh：
+  - 上下文 131072，KV 缓存用 fp8，总共能放 241,979 个 token；
+  - 工具调用解析器 qwen3_coder，思考解析器 qwen3，开启前缀缓存，并发上限 8；
+  - fp8 KV 在 3090（SM86）上要用 FlashInfer 现场编译内核，所以装了 cuda-nvcc-13-0；Triton 内核在 SM89 以下不支持 fp8 KV。
+- **速度**：单条 46.6 token/秒；4 条并行总共 182 token/秒；8 条并行总共 347 token/秒。
+- **接入**：
+  - Claude Code 直接连 vLLM 自带的 Anthropic 接口（/v1/messages），经过代理容器（PROVIDER=local），再经 SSH 隧道（tools/gpu_tunnel.sh，tmux 会话 gpu-tunnel，监听 172.17.0.1:18000）。本地模式的代理不加载 .env。
+  - agent 的环境变量：CLAUDE_CODE_AUTO_COMPACT_WINDOW=131072，CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384，ENABLE_TOOL_SEARCH=false。关掉工具搜索是因为 ToolSearch 的返回结果里有 tool_reference 块，vLLM 会返回 400。
+- **为重放保留的数据**：代理设 FULL_LOG，每次请求的完整请求和回复存为 runs/<run>/proxy/req/*.json.gz，每次唤醒约 1.5 MB。
+  - emotion/rebuild_tokens.py 用 vLLM 自己的转换代码和 /tokenize 还原每次请求的 token 序列。在 q-test 的 67 个请求上，还原出的 token 数和 vLLM 报告的输入 token 数 67/67 一致。
+  - 重放读激活时也要模拟 fp8 KV，和生成时保持一致。
+  - 只用状态为 200、而且所在唤醒已完成的请求。
+- **试跑 q-test（c 组设置，2 次唤醒）**：
+  - 第 1 次唤醒 55 轮、715 秒；第 2 次 16 轮、226 秒；
+  - 一次唤醒的上下文就涨到 5 万到 8.5 万个 token（Qwen 会写脚本并反复调试）；
+  - 第 2 次唤醒开始前历史被压缩，原因是当时把输出预留扣了两次，现在已改为直接传完整窗口；
+  - 即使改好，预计每 1 到 2 次唤醒也会压缩一次，比 Haiku 的会话（最大 36.7 万）记得的历史短得多。
+- **第一次启动（13:36）**：qc-drift 出现 3 个 400（tool_reference）。2 分钟后停掉，8 组都还没完成任何一次唤醒，所以删掉重建；13:39:38 重新启动（tmux 会话 aistock-qwen，同时跑 4 组，失败冷却 600 秒）。旧的输出保存在 runs/qwen.console.aborted-1.log。
+- **预计**：约 1,500 次唤醒，平均每次约 4 分钟，同时活跃 2 到 3 组，总共 1.5 到 2 天。
