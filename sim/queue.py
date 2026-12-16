@@ -115,7 +115,7 @@ def main():
                 if shutil.disk_usage(ROOT).free < 3e9:
                     raise StopRun("磁盘剩余不足 3 GB")
                 wake_no, t, w_after, fills, hits, nw, problems, elapsed, meta = r.step(a.timeout)
-                eq = Portfolio.from_dict(r.state["account"]).equity(r.prices(r.k_of(r.state["t"])))
+                eq = r.total_equity(r.k_of(r.state["t"]))  # futures + options account
                 top = ", ".join(f"{s}:{w:+.2f}" for s, w in sorted(w_after.items(), key=lambda x: -abs(x[1]))[:6])
                 log(f"{name} wake {wake_no} @ {ts(t)} pos=[{top}] n={len(w_after)} trades={len(fills)} next={nw}h "
                     f"triggers={len(hits)} equity@next={eq:.2f} turns={meta.get('num_turns')} {elapsed:.0f}s "
