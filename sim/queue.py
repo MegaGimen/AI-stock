@@ -62,8 +62,17 @@ def main():
         if a.end:
             end = str(pd.Timestamp(a.end + "+00:00"))
             if st["cfg"].get("end") != end:
+                old = st["cfg"].get("end")
+                t = pd.Timestamp(st["t"])
+                # a run that stopped only because it reached its old end is reopened when the end moves later;
+                # a liquidated run (or one whose coins are all gone) stays done
+                ended_by_date = old is not None and t >= pd.Timestamp(old)
+                bust = bool((st.get("account") or {}).get("liquidated"))
+                if st["done"] and ended_by_date and not bust and t < pd.Timestamp(end):
+                    st["done"] = False
+                    log(f"{name} reopened: end {str(old)[:16]} -> {end[:16]}")
                 st["cfg"]["end"] = end
-                st["done"] = st["done"] or pd.Timestamp(st["t"]) >= pd.Timestamp(end)
+                st["done"] = st["done"] or t >= pd.Timestamp(end)
                 r.save(st)
         if not st["done"]:
             runs[name] = r
