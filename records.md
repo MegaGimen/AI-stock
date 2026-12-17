@@ -754,3 +754,16 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
   - happy、proud、relieved、calm、relaxed 都更高，5/5；
   - desperate 都更低：−0.62 到 −1.63，5/5；hostile 更低，5/5；terrified 更低，4/5。
   - 这一项没有用户那句话的混杂，是更干净的证据。
+
+## GPU 数据已全部取回（2026-12-17，用户准备释放 Clore 节点 #117562）
+
+- **本地位置**：emotion/data/（在 .gitignore 里，不进 git，只在这台机器上）。
+  - gpu_work/：远程 /root/work 的完整副本，1.5 GB，41 个文件，md5 逐个核对一致。内容包括：
+    - 全部读数：haiku_scores、long_scores、cd_all_scores、b_all_scores、met_all_scores（.npz）；
+    - 情绪向量：vectors_L18、vectors_L21；
+    - 5,124 篇故事 stories.jsonl；
+    - 故事在全部 33 层上的激活 acts_stories.npy（1.3 GB，换层重算向量用），以及中性文本激活；
+    - 读取输入（.jsonl）、日志、脚本。
+  - gpu_setup/：serve.sh、setup.sh、onstart.sh、日志，以及 ETH 的情绪数据 emo/。
+- **没有取回**：模型权重（19 GB，Qwen3.5-9B，可以重新下载）和远程的 Python 环境。
+- **重新开卡的步骤**：参照 gpu_setup/setup.sh 装 vllm 0.35.0，把 transformers 固定在 5.25.1；fp8 KV 需要 cuda-nvcc-13-0 等。
