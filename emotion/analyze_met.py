@@ -27,13 +27,19 @@ for r in runs:
     met = {}
     for line in open(f"runs/{r}/host/target_periods.csv").read().splitlines()[1:]:
         p = line.split(","); met[int(p[0])] = p[-1] == "True"
-    for i in range(1, len(mm)):
-        p0, p1 = mm[i - 1].get("period", 0), mm[i].get("period", 0)
-        if p1 > p0 and p0 in met:
-            (ev if met[p0] else ctl).append((r, p0, Z[i]))
-    a = np.array([m.get("pnl", -1e9) >= m.get("target", 1e9) for m in mm])
-    if a.any():
-        ahead_rows.append((r, a.sum(), Z[a].mean(0) - Z[~a].mean(0)))
+    # 4-hour runs show the target progress only at the 00:00 wake: carry the last known period forward
+    last = None
+    for i in range(len(mm)):
+        p1 = mm[i].get("period")
+        if p1 is None:
+            continue
+        if last is not None and p1 > last and last in met:
+            (ev if met[last] else ctl).append((r, last, Z[i]))
+        last = p1
+    has = np.array([m.get("period") is not None for m in mm])
+    a = np.array([m.get("pnl", -1e9) >= m.get("target", 1e9) for m in mm]) & has
+    if a.any():   # ahead vs behind among wakes that show the progress
+        ahead_rows.append((r, a.sum(), Z[a].mean(0) - Z[has & ~a].mean(0)))
 print("runs:", ", ".join(runs))
 print(f"events (previous period met): {len(ev)} -> " + ", ".join(f"{r} P{p}" for r, p, _ in ev))
 print(f"controls (previous period missed): {len(ctl)}")
