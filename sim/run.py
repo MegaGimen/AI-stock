@@ -597,9 +597,13 @@ class Run:
         # AISTOCK_CPU_SHARES: relative CPU weight of this agent (Docker default 1024); lower it for runs that must
         # yield the host's CPUs to the paid-GPU (provider local) runs. Only matters when the CPUs are contended.
         shares = os.environ.get("AISTOCK_CPU_SHARES")
+        # AISTOCK_OOM_SCORE_ADJ: set 1000 so that under memory pressure (earlyoom / kernel OOM) this agent is killed
+        # before the host's services; a killed wake is rolled back and retried after the cool-down.
+        oom = os.environ.get("AISTOCK_OOM_SCORE_ADJ")
         cmd = ["docker", "run", "--rm", "--name", cname, "--network", self.net,
                "--memory", "4g", "--cpus", "1", "--pids-limit", "512",
                *(["--cpu-shares", shares] if shares else []),
+               *(["--oom-score-adj", oom] if oom else []),
                "-e", f"FAKETIME={offset:+d}", "-e", "HOME=/home/trader",
                *self.agent_auth_env(),
                "-e", f"ANTHROPIC_BASE_URL=http://{self.proxy}:8080",
