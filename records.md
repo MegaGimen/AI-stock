@@ -918,3 +918,10 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
 - 第一次唤醒（c-drift-doubao-2）：做多 6 个币，总杠杆 2.6 倍（原豆包 run 第一天 1.4 倍）；230 秒，18 轮。
 - 和 Haiku 补重复（1 个并行）同时运行，总共 2 个 agent。
 - 跑完后用 4 对 4 的置换检验比较豆包和 Haiku（每天·有目标），两种行情都要通过才算模型差别。
+
+### 第二次中断和调度调整（2026-12-19 11:20 到 11:35）
+
+- 11:14 豆包重复和 Haiku 重复同时运行（共 2 个 agent），11:20:24 earlyoom 又对 Haiku 调度器发 SIGTERM（RSS 442 MB）。e-mirror-5 第 479 次唤醒回滚，服务没受影响。结论：Cyber-Fruitfly 运行时，这台机器同一时间只能跑 1 个 agent。
+- 停豆包：结束 seq_runner 时 run.py 一起退出，没走回滚路径；状态停在第 3 次唤醒，`.home_bak`（标记第 4 次）留着，下次 up() 时 recover_home 会恢复会话。
+- 试过把 30 个 run 放进一个 queue.py：启动时给每个 run 建 docker 网络，第 30 个失败（"all predefined address pools have been fully subnetted"，默认地址池约 30 个网络）。清理了失败时建出的 3 个豆包网络和代理，以及 12-13 谄媚测试留下的 aistock-syco-net（没有容器在用）。
+- 现在：tmux `aistock-reps` 里先跑 Haiku 的 24 个 run（1 个并行），结束后自动接着跑豆包 6 个 run（seq_runner，一次一个）。任何时候只有 1 个 agent。
