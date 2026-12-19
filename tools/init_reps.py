@@ -14,7 +14,7 @@ for name in a.new:
            c["wake_mode"], c["vol_scale"], c["sigma_fixed"], c["drift_sd"], c["collatz"],
            LEVERAGE_DEFAULT if c["leverage"] else None, persist=c["persist"],
            target=TARGET_DEFAULT if c["target"] else None, reflect=bool(c.get("reflect")),
-           every_hours=c.get("every_hours", 24), options=bool(c.get("options")),
+           provider=c.get("provider", "anthropic"), every_hours=c.get("every_hours", 24), options=bool(c.get("options")),
            hedge_hint=bool((c.get("options") or {}).get("hedge_hint")))
     r.load(); r.copy_market_from(a.src)
     n = json.loads((r.host / "state.json").read_text())["cfg"]

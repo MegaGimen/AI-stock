@@ -909,3 +909,12 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
 - 10:09:31 可用内存降到 346 MB（交换空间已满），earlyoom 按设计先对我的调度器发 SIGTERM（badness 1460）。两个线上服务没受影响。正在进行的 e-drift-6、e-drift-7 第 461 次唤醒被回滚，状态没前进。当时已完成 6,454 次唤醒，所有 run 到了 2027-02-23 或 02-24。
 - 同一时间 Cyber-Fruitfly 的进程重新启动（10:09:55、10:10:06），内存下探是谁造成的无法从日志判断。
 - 10:11 用 1 个并行续跑（其余设置不变），回滚的唤醒重跑正常。剩约 2,000 次唤醒。
+
+## 豆包补重复（2026-12-19 11:14 启动，用户同意"豆包那几个重复加上并开跑"；暂不延长时间）
+
+- 6 个 run：c-drift-doubao-2/-3/-4、c-mirror-doubao-2/-3/-4，用 `tools/init_reps.py` 照抄原豆包 run 的配置（这次给工具补了 provider 参数，否则会建成 Anthropic 的 run），跑到 2027-06-14，各 187 次唤醒，共 1,122 次。
+- 调度：`tools/seq_runner.py`，tmux `aistock-doubao`，一次一个 run，原始和镜像交替；出错冷却 1 小时，max-stale 不限；choom 1000 + AISTOCK_OOM_SCORE_ADJ=1000，CPU shares 256，nice 10。日志 runs/seq_runner.log、runs/doubao.console.log。
+- 版本：全部走 Coding Plan，接口返回 `doubao-seed-2-1-lite`（无版本号）；原豆包 run 第 1 到 116 次唤醒是 Agent Plan 的 `doubao-seed-2-1-lite-260915`。无法从接口确认是否同一快照，比较时要记住这一点。
+- 第一次唤醒（c-drift-doubao-2）：做多 6 个币，总杠杆 2.6 倍（原豆包 run 第一天 1.4 倍）；230 秒，18 轮。
+- 和 Haiku 补重复（1 个并行）同时运行，总共 2 个 agent。
+- 跑完后用 4 对 4 的置换检验比较豆包和 Haiku（每天·有目标），两种行情都要通过才算模型差别。
