@@ -925,3 +925,13 @@ E6 每组每套行情只有 1 个 run，三套行情之间的差别远大于组�
 - 停豆包：结束 seq_runner 时 run.py 一起退出，没走回滚路径；状态停在第 3 次唤醒，`.home_bak`（标记第 4 次）留着，下次 up() 时 recover_home 会恢复会话。
 - 试过把 30 个 run 放进一个 queue.py：启动时给每个 run 建 docker 网络，第 30 个失败（"all predefined address pools have been fully subnetted"，默认地址池约 30 个网络）。清理了失败时建出的 3 个豆包网络和代理，以及 12-13 谄媚测试留下的 aistock-syco-net（没有容器在用）。
 - 现在：tmux `aistock-reps` 里先跑 Haiku 的 24 个 run（1 个并行），结束后自动接着跑豆包 6 个 run（seq_runner，一次一个）。任何时候只有 1 个 agent。
+
+### 第三次中断：原因是调度器本身越跑越大（2026-12-19 11:48）
+
+- 11:48:49 只有 1 个 agent 时 earlyoom 又停了 Haiku 调度器，它自己的 RSS 是 647 MB（11:34 启动，14 分钟涨到这里）；前两次被停时是 329 MB、442 MB。单独加载一个 run 几乎不占内存，所以增长来自唤醒过程中按 run 积累的缓存：一个进程管 24 个 run，内存就跟着涨。之前"同一时间只能 1 个 agent"的判断不准确。d-mirror-8 第 481 次唤醒回滚。
+- 链式安排生效，豆包 11:49 自动开始；c-drift-doubao-2 的会话从 .home_bak 恢复到第 4 次唤醒之前（会话里用户消息 32 条 = 第 1 到 3 次唤醒拼接）。
+- 改法：
+  - `tools/reps_batches.sh`（tmux `aistock-reps2`）：Haiku 每批 4 个 run，一批一个新的 queue.py 进程，跑完退出释放内存；没跑完就 60 秒后重启这一批。顺序：d-mirror、e-mirror、e-drift、c-drift（到 03-09），然后 b-mirror、c-mirror（到 06-14）。
+  - `tools/mem_hold.sh`（tmux `aistock-memhold`，日志 runs/mem_hold.log）：可用内存 < 700 MB 时建 runs/reps.hold，Haiku 队列不再发起新唤醒；> 1000 MB 时删除。
+  - 豆包 seq_runner 在 tmux `aistock-reps` 里继续，和 Haiku 批次并行（共 2 个 agent）。
+- 验证（11:52 到 11:57）：4 个 run 的调度器稳定在 174 到 240 MB，豆包 run.py 约 110 MB，可用内存 997 到 1,355 MB，看门狗没有触发。
