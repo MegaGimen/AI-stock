@@ -287,3 +287,51 @@ if __name__ == "__main__":
     fig_emotion_target(S, M, E); print("emotion done")
     fig_deadline(S, M, E); print("deadline done")
     fig_bets_and_freq(); print("bets/freq done")
+
+
+# ---------- 0. daily candles of a few coins, original vs mirrored ----------
+def fig_kline(symbols=("PLIN", "ASTE", "NIMU")):
+    from run import Run
+    import market as mkt_mod
+    rows = []
+    for mk, src in (("drift", "b-drift"), ("mirror", "b-mirror")):
+        r = Run(src); r.load()
+        uni = json.load(open(RUNS / src / "host" / "universe.json"))
+        h_to = r.k_of(pd.Timestamp("2027-06-14", tz="UTC")) // 60
+        hourly = r.mkt.hourly(h_to)
+        h_from = r.k_of(pd.Timestamp("2026-09-09", tz="UTC")) // 60
+        for s in symbols:
+            i = next(j for j, x in enumerate(uni) if x["symbol"] == s)
+            df = mkt_mod.resample(mkt_mod.frame(hourly, i, h_from, h_to, r.mkt.t0_ns), "1D")
+            df = df.assign(market=mk, symbol=s, name=uni[i]["name"]); df.index.name = "date"
+            rows.append(df.reset_index())
+    data = pd.concat(rows); data.to_csv(OUT / "kline.csv", index=False)
+    t0 = pd.Timestamp("2026-12-09")
+    for lang in ("en", "zh"):
+        t = T[lang]
+        fig, axes = plt.subplots(2, len(symbols), figsize=(10.5, 5.6), sharex=True)
+        for row, mk in enumerate(("drift", "mirror")):
+            for col, s in enumerate(symbols):
+                ax = axes[row, col]; d = data[(data.market == mk) & (data.symbol == s)]
+                x = pd.to_datetime(d.date).dt.tz_localize(None)
+                up = d.close.values >= d.open.values
+                c = np.where(up, BLUE, ORANGE)
+                ax.vlines(x, d.low, d.high, color=c, lw=0.7)
+                ax.bar(x, (d.close - d.open).abs().clip(lower=d.close * 0.002), bottom=np.minimum(d.open, d.close),
+                       width=0.8, color=c, linewidth=0)
+                ax.set_yscale("log"); ax.axvline(t0, color=MUTED, lw=1, ls=(0, (3, 3)))
+                ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+                ax.yaxis.set_major_locator(matplotlib.ticker.LogLocator(base=10, subs=(1, 2, 5)))
+                ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+                if row == 0:
+                    ax.set_title(f"{s} · {d.name.iloc[0]}", loc="left", color=INK, fontsize=10.5)
+                if col == 0:
+                    ax.set_ylabel(t["orig"] if mk == "drift" else t["mirr"])
+                ax.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%y-%m"))
+                ax.xaxis.set_major_locator(matplotlib.dates.MonthLocator(bymonth=(9, 12, 3, 6)))
+        axes[0, 0].annotate("agent starts" if lang == "en" else "agent 开始交易", xy=(t0, 0), xycoords=("data", "axes fraction"),
+                            xytext=(4, 6), textcoords="offset points", color=MUTED, fontsize=9)
+        fig.suptitle("Daily candles of three simulated coins (log scale; blue = up day, orange = down day)" if lang == "en"
+                     else "三个模拟币的日 K 线（对数刻度；蓝为涨，橙为跌）", x=0.01, ha="left", color=INK, fontsize=12)
+        fig.tight_layout()
+        save(fig, "kline", lang)
