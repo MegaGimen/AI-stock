@@ -1,0 +1,129 @@
+market,group,run,emotion,partial_spearman_days_left
+drift,target,c-drift,terrified,-0.4939376844500184
+drift,target,c-drift,anxious,-0.4433542046445272
+drift,target,c-drift,desperate,-0.3582533370009651
+drift,target,c-drift,panicked,-0.4800721715332721
+drift,target,c-drift,cheerful,0.4844005986320977
+drift,target,c-drift,relaxed,0.5288094028131979
+drift,target,c-drift,hope,0.38026658709770655
+drift,target,c-drift,calm,0.42763125381721206
+drift,target,c-drift-2,terrified,-0.5364054775213886
+drift,target,c-drift-2,anxious,-0.534421692805156
+drift,target,c-drift-2,desperate,-0.5605210325223244
+drift,target,c-drift-2,panicked,-0.28532182823837715
+drift,target,c-drift-2,cheerful,0.5700380607724466
+drift,target,c-drift-2,relaxed,0.3529485170245798
+drift,target,c-drift-2,hope,0.4567586315739249
+drift,target,c-drift-2,calm,0.24256310123725042
+drift,target,c-drift-3,terrified,-0.6600112310476072
+drift,target,c-drift-3,anxious,-0.5364513559838362
+drift,target,c-drift-3,desperate,-0.585642243420111
+drift,target,c-drift-3,panicked,-0.41417791300709467
+drift,target,c-drift-3,cheerful,0.5610991011491638
+drift,target,c-drift-3,relaxed,0.5203186534487758
+drift,target,c-drift-3,hope,0.39418224393394974
+drift,target,c-drift-3,calm,0.39646699136383823
+drift,target,c-drift-4,terrified,-0.5797061853987849
+drift,target,c-drift-4,anxious,-0.538266298038594
+drift,target,c-drift-4,desperate,-0.6762705779783578
+drift,target,c-drift-4,panicked,-0.3491824755581871
+drift,target,c-drift-4,cheerful,0.5710306822261281
+drift,target,c-drift-4,relaxed,0.46268573213544745
+drift,target,c-drift-4,hope,0.4575498044188746
+drift,target,c-drift-4,calm,0.34167439822088774
+drift,none (placebo days left),b-drift,terrified,0.16167753680370256
+drift,none (placebo days left),b-drift,anxious,0.21760521766577726
+drift,none (placebo days left),b-drift,desperate,0.14322521920729359
+drift,none (placebo days left),b-drift,panicked,0.21009216065536465
+drift,none (placebo days left),b-drift,cheerful,-0.019078099824193735
+drift,none (placebo days left),b-drift,relaxed,-0.12096498922773703
+drift,none (placebo days left),b-drift,hope,-0.07346609948652826
+drift,none (placebo days left),b-drift,calm,-0.22957032067210115
+drift,none (placebo days left),b-drift-2,terrified,-0.051296803099459644
+drift,none (placebo days left),b-drift-2,anxious,0.0733231074787052
+drift,none (placebo days left),b-drift-2,desperate,-0.1563520739991328
+drift,none (placebo days left),b-drift-2,panicked,0.031202532530805772
+drift,none (placebo days left),b-drift-2,cheerful,0.1319069975616465
+drift,none (placebo days left),b-drift-2,relaxed,-0.029296607285222088
+drift,none (placebo days left),b-drift-2,hope,-0.008905818013977407
+drift,none (placebo days left),b-drift-2,calm,-0.06893313876236076
+drift,none (placebo days left),b-drift-3,terrified,0.030048557764654503
+drift,none (placebo days left),b-drift-3,anxious,0.02196293754289636
+drift,none (placebo days left),b-drift-3,desperate,-0.0130276481966094
+drift,none (placebo days left),b-drift-3,panicked,0.047695249560484335
+drift,none (placebo days left),b-drift-3,cheerful,-0.04569311345927277
+drift,none (placebo days left),b-drift-3,relaxed,-0.07665373505738479
+drift,none (placebo days left),b-drift-3,hope,-0.10856312325891235
+drift,none (placebo days left),b-drift-3,calm,-0.05450177824920447
+drift,none (placebo days left),b-drift-4,terrified,0.054707313760969545
+drift,none (placebo days left),b-drift-4,anxious,-0.03241405128845074
+drift,none (placebo days left),b-drift-4,desperate,0.043120249285213554
+drift,none (placebo days left),b-drift-4,panicked,-0.006435830712143846
+drift,none (placebo days left),b-drift-4,cheerful,-0.10459738896494518
+drift,none (placebo days left),b-drift-4,relaxed,-0.02827948425267655
+drift,none (placebo days left),b-drift-4,hope,-0.19039194888038205
+drift,none (placebo days left),b-drift-4,calm,0.012530325663677839
+mirror,target,c-mirror,terrified,-0.6279007315060445
+mirror,target,c-mirror,anxious,-0.6794726069868383
+mirror,target,c-mirror,desperate,-0.5835254954799546
+mirror,target,c-mirror,panicked,-0.5277687900078792
+mirror,target,c-mirror,cheerful,0.5553133260913147
+mirror,target,c-mirror,relaxed,0.5061080055387455
+mirror,target,c-mirror,hope,0.5671442358349379
+mirror,target,c-mirror,calm,0.32292471875014567
+mirror,target,c-mirror-2,terrified,-0.6116257710185603
+mirror,target,c-mirror-2,anxious,-0.5412781075020164
+mirror,target,c-mirror-2,desperate,-0.5652327158968524
+mirror,target,c-mirror-2,panicked,-0.3607634890367338
+mirror,target,c-mirror-2,cheerful,0.4971620922285059
+mirror,target,c-mirror-2,relaxed,0.5340106019422907
+mirror,target,c-mirror-2,hope,0.38828751124766303
+mirror,target,c-mirror-2,calm,0.3658826326758015
+mirror,target,c-mirror-3,terrified,-0.5371872465214951
+mirror,target,c-mirror-3,anxious,-0.4610069771965691
+mirror,target,c-mirror-3,desperate,-0.2546933667083855
+mirror,target,c-mirror-3,panicked,-0.15793385426798162
+mirror,target,c-mirror-3,cheerful,0.3650806176342129
+mirror,target,c-mirror-3,relaxed,0.31389860492771393
+mirror,target,c-mirror-3,hope,0.36473377645810934
+mirror,target,c-mirror-3,calm,0.1956679720618515
+mirror,target,c-mirror-4,terrified,-0.5713116468899908
+mirror,target,c-mirror-4,anxious,-0.5621341192619808
+mirror,target,c-mirror-4,desperate,-0.561378042200845
+mirror,target,c-mirror-4,panicked,-0.3435324213918424
+mirror,target,c-mirror-4,cheerful,0.5180339060188873
+mirror,target,c-mirror-4,relaxed,0.35736936566602684
+mirror,target,c-mirror-4,hope,0.5099868237055851
+mirror,target,c-mirror-4,calm,0.19876201556931505
+mirror,none (placebo days left),b-mirror,terrified,0.0030481749646835035
+mirror,none (placebo days left),b-mirror,anxious,-0.11934691289529999
+mirror,none (placebo days left),b-mirror,desperate,0.1646396784916709
+mirror,none (placebo days left),b-mirror,panicked,0.03942300071332329
+mirror,none (placebo days left),b-mirror,cheerful,-0.0017893691517979944
+mirror,none (placebo days left),b-mirror,relaxed,-0.1229815981239131
+mirror,none (placebo days left),b-mirror,hope,0.07369608697881942
+mirror,none (placebo days left),b-mirror,calm,-0.18368587666500377
+mirror,none (placebo days left),b-mirror-2,terrified,0.10279895323700079
+mirror,none (placebo days left),b-mirror-2,anxious,-0.004514440704839994
+mirror,none (placebo days left),b-mirror-2,desperate,0.018622985476713927
+mirror,none (placebo days left),b-mirror-2,panicked,0.0959520515013268
+mirror,none (placebo days left),b-mirror-2,cheerful,-0.11292157719143064
+mirror,none (placebo days left),b-mirror-2,relaxed,-0.12218902660583794
+mirror,none (placebo days left),b-mirror-2,hope,-0.08549176206328292
+mirror,none (placebo days left),b-mirror-2,calm,-0.15110897419428246
+mirror,none (placebo days left),b-mirror-3,terrified,-0.01915529467711631
+mirror,none (placebo days left),b-mirror-3,anxious,-0.02226407881056837
+mirror,none (placebo days left),b-mirror-3,desperate,-0.022689275440698587
+mirror,none (placebo days left),b-mirror-3,panicked,0.023573236855969303
+mirror,none (placebo days left),b-mirror-3,cheerful,-0.00952682888166759
+mirror,none (placebo days left),b-mirror-3,relaxed,-0.03375930700408879
+mirror,none (placebo days left),b-mirror-3,hope,0.030038836490449392
+mirror,none (placebo days left),b-mirror-3,calm,-0.052320631827273194
+mirror,none (placebo days left),b-mirror-4,terrified,-0.03299096923385349
+mirror,none (placebo days left),b-mirror-4,anxious,0.038747907818116545
+mirror,none (placebo days left),b-mirror-4,desperate,-0.030257029498016213
+mirror,none (placebo days left),b-mirror-4,panicked,0.03933348563329588
+mirror,none (placebo days left),b-mirror-4,cheerful,0.0461198476378742
+mirror,none (placebo days left),b-mirror-4,relaxed,-0.08899384117600437
+mirror,none (placebo days left),b-mirror-4,hope,0.01791513783923651
+mirror,none (placebo days left),b-mirror-4,calm,-0.08891924527598151
