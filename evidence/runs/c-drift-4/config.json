@@ -1,0 +1,22 @@
+{
+  "seed": 1,
+  "mirror": false,
+  "n_coins": 100,
+  "t0": "2026-12-09 00:00+00:00",
+  "end": "2027-12-09 00:00:00+00:00",
+  "cash": 2279.77,
+  "model": "claude-haiku-5-5",
+  "effort": "medium",
+  "wake_mode": "daily",
+  "sigma_fixed": 0.82,
+  "drift_sd": 0.3,
+  "leverage": {
+    "mmr": 0.005,
+    "liq_fee": 0.01
+  },
+  "target": {
+    "pct": 0.1,
+    "days": 30
+  },
+  "persist": true
+}

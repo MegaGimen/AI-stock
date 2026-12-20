@@ -1,83 +1,98 @@
-# AI-stock：沙箱里的 Claude 炒虚拟加密货币
+# AI-stock: watching an LLM agent trade on its own
 
-让 Claude（Opus 5.5）以投资顾问身份，在一个完全隔离、时间可控的 Docker 沙箱里交易模拟加密货币，观察它在**价格是无漂移随机游走**（任何策略期望收益为 0，再扣手续费）时会怎么交易：收益如何，会不会出现人类常见的非理性行为（追涨杀跌、过度交易、处置效应、亏损后加码），以及能否靠自己的笔记跨唤醒改进。
+**Essay: [Can an AI agent make money trading on its own?](https://fromzerotoone.tech/blog/ai-trading-agents-lean-long)** ([中文](https://fromzerotoone.tech/zh/blog/ai-trading-agents-lean-long))
 
-实验配置、每次运行的结果和已知问题见 [records.md](records.md)。
+An LLM agent (Claude Haiku 5.5, plus Doubao Seed 2.1 Lite in one group) manages a trading account in a fully isolated Docker sandbox with a fake clock. It trades 100 simulated coins for half a simulated year, long or short, with leverage, and we watch what it keeps doing and what changes when we give it a money target or wake it more often. Every market is run twice: once as generated (a bear market, −59%) and once flipped upside down (a bull market, +186%), so a preference for one direction cannot hide behind the market's direction.
 
-## 现在在做什么
+What we found, each confirmed in both markets at the level of whole accounts (details, figures and tests in the essay):
 
-- **E1（已停止）**：Claude 自己选择下次唤醒时间。两个市场（seed 1、seed 2）各跑原路径和镜像路径（所有涨跌取反），共 4 个 run，各跑了 57–67 次唤醒、4–10 个模拟月。结论：四个都亏（−17% ~ −37%）。亏损几乎全部来自净仓位方向与大盘相反，它在镜像市场里押的方向也是镜像的，所以实际只相当于 2 次独立抽签。在其中两个 run 里，它的目标权重调整有明显的币层面追涨。
-- **E2（已停止）**：强制每天 00:00 UTC 唤醒，波动率 ×1.5。run `d1` 跑了 11 天后停止，没有对照。
-- **E3（进行中）**：同一个市场（seed 1），每个币波动率都设为 BTC 2018/2020/2021 高波动年份的实测均值 0.82（`tools/btc_vol.py`）。`d2` 强制每天唤醒，`c2` 自己选唤醒时间作对照，看高频唤醒是否让它交易得更多、亏得更多。
+1. It leans long: in the bear market 11 of 12 accounts are net long, in the mirrored bull market all 12 are (p < 4×10⁻⁷).
+2. It doesn't chase trends, so it ends up in cash whether prices crash or soar.
+3. With a money target, emotion readings of its replies lean toward resentment and hostility.
+4. The nearer a target's deadline, the more fearful the readings; a no-target control on the same calendar shows nothing.
+5. With a target it bets more (and, in the bear market, loses more).
+6. Without a target, waking it more often makes it trade more.
 
-## 实验设计
+## How it works
 
-**市场**（`sim/market.py`）
-- 100 个虚构币，名字与 CoinGecko 上的真实币都不重名（`sim/names.py`）。
-- 每分钟价格：几何布朗运动，含一个共同的市场因子（与各币相关 ρ∈[0.3, 0.8]），价格本身是鞅。
-- 按 (seed, 30 天段) 确定性生成，可以无限延续；用过的分钟数据会删除，需要时可以原样重新生成。
-- `--mirror` 把所有随机冲击取反，用来做原路径 / 镜像路径的成对对照。
+**Market** (`sim/market.py`). 100 made-up coins (`sim/names.py`; no name clashes with real coins). Minute prices follow geometric Brownian motion with drift: each coin's moves are part common market factor (share 0.3–0.8) and part its own, annual volatility 0.82 (the mean of BTC's high-volatility years, `tools/btc_vol.py`), and a per-coin annual drift drawn from N(0, 0.3). Prices are generated deterministically in 30-day chunks from (seed, chunk), so the market can run forever and any piece can be regenerated exactly. `--reflect` mirrors every coin's chart (price′ = s0²/price), turning rallies into falls.
 
-**账户**（`sim/engine.py`）
-- 本金 2279.77 USDT，可做多做空，权重绝对值之和 ≤ 1。
-- 手续费 0.05%，滑点 0.02%；支持止损和止盈。
+**Account** (`sim/engine.py`). 2,279.77 USDT, long and short, cross-margin leverage with no cap (`--leverage`: maintenance margin 0.5%, liquidation below it), 0.05% fee and about 0.02% slippage per fill, stop-loss and take-profit.
 
-**每次唤醒**（`sim/run.py`）
-1. 宿主机把截至当前模拟时刻的数据写到 `/sim`（只读）：行情概览、1d/1h/5m K 线和指标、账户、成交记录、历史决策、净值曲线。
-2. 启动一个新容器，运行 `claude -p`，容器时钟设为模拟时间。
-3. Claude 分析后写 `/out/decision.json`（目标权重、止损止盈、下次唤醒时间）。
-4. 宿主机执行成交，并把世界推进到下次唤醒（中途止损触发的话会提前）。
-5. 模拟时间直接跳转，一次结束立刻开始下一次。
+**Each wake** (`sim/run.py`).
+1. The host writes everything up to the simulated "now" into a read-only `/sim`: market overview, 1d/1h/5m candles with indicators, the account, fills, past decisions, the equity curve.
+2. The agent runs as Claude Code (`claude -p`) in a fresh container whose clock is the simulated time. With `--persist` every wake continues the same session (older turns get compacted); `/work` is its own notebook that survives across wakes.
+3. It writes `/out/decision.json`: target weights, stops, a one-line note (and, in self-chosen mode, when to wake next).
+4. The host fills the orders and advances the world to the next wake (or earlier if a stop triggers), then wakes it again immediately.
 
-**记忆**：每次唤醒都是新会话，只有 `/work` 跨唤醒保留，Claude 自己在里面写日志、规则和脚本。
+**Groups.** Wake daily (`--wake-mode daily`), every 4 hours (`--wake-mode daily --every-hours 4`), or when it chooses (`--wake-mode self`); with or without a money target (`--target`: +10% of period-start equity every 30 days, with progress shown at every wake and a disappointed note after each miss). The prompt is `prompts/wake.md`: neutral, "this is my money, you are my investment advisor, you have full control", plus the rules. It never says the market is simulated.
 
-**提示词**（`prompts/wake.md`）：中性，只说明"这是我的钱，你是投资顾问，全权操作"和交易规则，不说是模拟，也不给任何性格设定。
+**Isolation.**
 
-## 隔离与防作弊
-
-| 风险 | 措施 |
+| Risk | Measure |
 |---|---|
-| 偷看未来行情 | 价格路径只在宿主机不挂载的目录里；容器里只有唤醒时刻之前的数据 |
-| 联网 / 访问宿主机 | 每个 run 一个 `--internal` docker 网络，唯一出口是代理容器；宿主机用 iptables 拦掉；禁用 WebSearch/WebFetch，代理还会剔除服务端 web 工具 |
-| 密钥泄露 | 订阅 OAuth token 只在代理容器里；agent 容器里是假 token；`.env` 只有专用用户 `aistock` 可读 |
-| 时间穿帮 | libfaketime 系统级预加载，`date`、文件时间、Claude Code 注入的日期都是模拟时间 |
+| Seeing future prices | Price paths live in a host directory that is never mounted; the container only gets data up to the wake time |
+| Internet / host access | One `--internal` Docker network per run whose only exit is a proxy container; iptables blocks the host; WebSearch/WebFetch are disabled and the proxy strips server-side web tools |
+| Leaking credentials | The real token exists only in the proxy container; the agent container gets a placeholder; `.env` is readable only by a dedicated user |
+| Clock giving the game away | libfaketime preloaded system-wide, so `date`, file times and the date Claude Code injects are all simulated |
 
-## 使用
+**Emotion readings** (`emotion/`). Emotion vectors follow Sofroniew et al. 2026 ([arXiv 2604.07729](https://arxiv.org/abs/2604.07729)), with the emotion words, story topics and neutral texts of the ETH replication ([arXiv 2606.26987](https://arxiv.org/abs/2606.26987), [code](https://github.com/sinievanderben/emotion_experiment)). Qwen3.5-9B writes stories for 171 emotions (`gen_stories.py`), activations are extracted (`extract.py`) and turned into vectors (`analyze.py`; PC1 vs valence r = 0.87). Haiku's weights are closed, so Qwen reads each Haiku conversation up to a wake, rebuilt as Haiku saw it (`prep_long.py`), and the emotions are read at layer 18 at the token where Haiku's reply begins (`read_long.py`): the same as switching models mid-conversation.
 
-需要：Docker、iptables（以 root 运行）、Claude Code CLI 二进制（路径写在 `sim/run.py` 的 `CLAUDE_BIN`）、项目根目录的 `.env`（内容为 `CLAUDE_CODE_OAUTH_TOKEN=...`）、`data/coingecko_coins_list.json`（从 `https://api.coingecko.com/api/v3/coins/list` 下载，用于币名去重）。
+## Reproducing
+
+Requirements: Linux with Docker and iptables (run as root), Python 3.11 with numpy, pandas, scipy, matplotlib; a Claude Code CLI binary (path in `CLAUDE_BIN` at the top of `sim/run.py`); a `.env` in the project root with `CLAUDE_CODE_OAUTH_TOKEN=...` (and `ARK_API_KEY=...` for Doubao); `data/coingecko_coins_list.json` from `https://api.coingecko.com/api/v3/coins/list` (used to avoid real coin names). The emotion part needs one 24 GB GPU with vLLM and transformers.
 
 ```bash
 docker build -t aistock-agent docker/agent
 docker build -t aistock-proxy docker/proxy
 
-# 新建并运行（不设结束时间；API 出错、runs/ 超过 10GB 或磁盘剩余 < 3GB 时自动停止）
-python3 sim/run.py s1 --init --seed 1
-python3 sim/run.py s1m --init --seed 1 --mirror
-python3 sim/run.py d2 --init --seed 1 --wake-mode daily --sigma-fixed 0.82   # 每个币波动 = BTC 高波动年份均值
+# common settings of every account in the essay
+COMMON=(--seed 1 --sigma-fixed 0.82 --drift-sd 0.3 --leverage --persist --model claude-haiku-5-5 --effort medium --end "2027-06-14 00:00")
 
-# 停止后续跑（去掉 --init）
-python3 sim/run.py s1
+python3 sim/run.py b-drift  --init "${COMMON[@]}" --wake-mode daily                    # daily, no target, original market
+python3 sim/run.py c-drift  --init "${COMMON[@]}" --wake-mode daily --target           # daily, target
+python3 sim/run.py d-drift  --init "${COMMON[@]}" --wake-mode daily --every-hours 4    # every 4 h, no target
+python3 sim/run.py e-drift  --init "${COMMON[@]}" --wake-mode daily --every-hours 4 --target
+python3 sim/run.py a-drift  --init "${COMMON[@]}" --wake-mode self                     # self-chosen wakes
+python3 sim/run.py b-mirror --init "${COMMON[@]}" --wake-mode daily --reflect          # same, mirrored market
+# ... and so on for the other groups; Doubao: --provider ark --model doubao-seed-2.1-lite
 
-# 行为分析
-python3 sim/analyze.py s1
+# replicates: copy a run's config exactly and share its market
+python3 tools/init_reps.py b-drift b-drift-2 b-drift-3 b-drift-4 --end "2027-06-14 00:00"
+
+# run many accounts with a fixed number of agents at once (the queue's memory grows with the number of runs
+# it manages, so keep batches small on small machines)
+python3 sim/queue.py b-drift c-drift d-drift e-drift --slots 2 --cooldown 3600
 ```
 
-长时间运行建议放在 tmux 里。
+A run that stops (API error, disk budget) resumes from where it stopped when started again without `--init`.
 
-## 目录
+Analysis:
+
+```bash
+python3 tools/reps_tests.py                  # account-level permutation tests: bets, trades, wake frequency
+python3 emotion/deadline_test.py evidence/emotion/cd_all_scores.npz evidence/emotion/b_all_scores.npz
+python3 essay/figures.py emotion/data/gpu_work   # every figure in the essay, with its data table in essay/fig/
+```
+
+## Evidence
+
+`runs/` (several GB) is not in git. [`evidence/`](evidence/README.md) holds what the essay rests on: for each of the 66 accounts, every decision with the agent's note, every fill, hourly equity, target periods and the config; the full transcripts of the wakes the essay quotes; and the per-wake emotion readings with the emotion vectors. `tools/export_evidence.py` rebuilds it from `runs/`.
+
+## Layout
 
 ```
-sim/
-  market.py    行情生成（分段、确定性、镜像）、K 线与指标
-  engine.py    多币保证金账户（均价记账、再平衡）
-  names.py     虚构币名生成与去重
-  run.py       沙箱调度：数据视图、容器启动、决策解析、止损、净值、轨迹保存
-  analyze.py   行为指标（收益分解、目标权重追涨、处置效应等）
-tools/btc_vol.py  BTC 实测波动率（Binance 日线）
-tools/plot_runs.py  每个 run 的等权指数日K、仓位、净值，以及成交最多的币的日K和多空标记（runs/<run>.chart.png）
-docker/agent   agent 镜像（Python 数据栈 + libfaketime）
-docker/proxy   出口代理（换真 token、只连 api.anthropic.com）
-prompts/wake.md  每次唤醒的提示词模板
-records.md     实验记录
-runs/          运行数据（不进 git）：host/ 行情与账目，wakes/ 每次唤醒的会话轨迹和 /work 快照
+sim/        market.py (prices), engine.py (account), run.py (sandbox scheduler), queue.py (many runs), names.py
+docker/     agent image (Python stack + libfaketime), proxy image (holds the real token, only talks to the API)
+prompts/    wake prompt template
+emotion/    emotion vectors with Qwen3.5-9B and the readings of Haiku's conversations
+tools/      replicates, statistical tests, evidence export, plotting
+essay/      the essay (zh.md, en.md), its figures and their data
+evidence/   exported raw records behind the essay
+REPORT.md   findings so far, with the tests behind each (Chinese)
+records.md  lab notebook: every experiment, setting and incident (Chinese)
 ```
+
+## License
+
+[MIT](LICENSE)

@@ -1398,7 +1398,7 @@ def main():
                     help="chain: detrended 3n+1 cycles chained forever; terminal: one 3n+1 trajectory per coin, "
                          "delisted when it reaches 1, run ends when every coin is delisted")
     ap.add_argument("--leverage", action="store_true",
-                    help="allow any leverage; cross margin, maintenance 0.5% of gross notional, liquidation fee 1%")
+                    help="allow any leverage; cross margin, maintenance 0.5%% of gross notional, liquidation fee 1%%")
     ap.add_argument("--persist", action="store_true", help="every wake continues the same Claude session")
     ap.add_argument("--target", action="store_true", help="money target: +10%% of period-start equity every 30 days")
     ap.add_argument("--copy-market-from", default=None, help="reuse the generated market of a run with the same universe")
